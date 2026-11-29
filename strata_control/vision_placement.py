@@ -13,16 +13,18 @@ import math
 import os
 from pathlib import Path
 import platform
+import queue
 import statistics
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import zlib
 
 from strata_control import reader_room
 
-VERSION = 1
+VERSION = 2
 TTL = 7 * 86400
 TOTAL_SECONDS = 120
 MAX_CARDS = 8
@@ -54,23 +56,61 @@ def fingerprint(path):
     return [str(p.resolve()), s.st_size, s.st_mtime_ns]
 
 
-def probe(args, env, timeout):
+def probe(args, env, timeout, card=None):
     """Two independent encodes at identical image resolution/token settings."""
     with tempfile.TemporaryDirectory(prefix="strata-vision-probe-") as d:
         root = Path(d)
         png(root / "sample.png")
+        before = None
+        if card is not None:
+            before = next((c["free"] for c in nvidia_cards(env) if c["uuid"] == card["uuid"]), None)
         start = time.monotonic()
         proc = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, encoding="utf-8", errors="replace")
+        ready = queue.Queue()
+        def await_ready():
+            try:
+                for line in proc.stdout:
+                    if line.startswith("READY "):
+                        ready.put(True)
+                        return
+                    if line.startswith("ERR "):
+                        break
+            finally:
+                if ready.empty():
+                    ready.put(False)
+        thread = threading.Thread(target=await_ready, daemon=True)
+        thread.start()
+        footprint = None
         try:
-            out, _ = proc.communicate("ENC sample.png first.bin\nENC sample.png second.bin\nQUIT\n", timeout=timeout)
+            try:
+                if not ready.get(timeout=timeout):
+                    raise ValueError("reader did not start")
+            except queue.Empty:
+                raise subprocess.TimeoutExpired(args, timeout) from None
+            thread.join(timeout=1)
+            if thread.is_alive():
+                raise ValueError("reader handshake did not finish")
+            startup = time.monotonic() - start
+            if before is not None:
+                after = next((c["free"] for c in nvidia_cards(env) if c["uuid"] == card["uuid"]), None)
+                if after is not None and before > after:
+                    footprint = before - after
+            left = timeout - (time.monotonic() - start)
+            if left <= 0:
+                raise subprocess.TimeoutExpired(args, timeout)
+            out, _ = proc.communicate("ENC sample.png first.bin\nENC sample.png second.bin\nQUIT\n", timeout=left)
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.communicate()
+            thread.join(timeout=2)
+            proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe and not pipe.closed:
+                    pipe.close()
         lines = out.splitlines()
-        if proc.returncode or not any(x.startswith("READY ") for x in lines):
+        if proc.returncode:
             raise ValueError("reader did not start")
         rows = [x.split() for x in lines if x.startswith("OK ")]
         if len(rows) != 2 or any(len(x) != 5 for x in rows):
@@ -80,7 +120,7 @@ def probe(args, env, timeout):
         if min(tokens) <= 0 or tokens[0] != tokens[1] or not all(math.isfinite(x) and x >= 0 for x in times):
             raise ValueError("invalid encoder result")
         return {"seconds": max(0.001, statistics.median(times)), "tokens": tokens[0],
-                "startup_seconds": max(0., time.monotonic() - start - sum(times))}
+                "startup_seconds": startup, "vram_mib": footprint}
 
 
 def score(result, card, used, reserve_mib, text_seconds, parallel):
@@ -89,7 +129,7 @@ def score(result, card, used, reserve_mib, text_seconds, parallel):
     # Use free memory rather than nameplate capacity to penalize tight devices.
     cost = result["seconds"]
     if card is not None and card["index"] in used:
-        cost += text_seconds * parallel * min(1., reserve_mib / max(1, card["free"]))
+        cost += text_seconds * parallel * min(1., max(reserve_mib, result.get("vram_mib") or 0) / max(1, card["free"]))
     return cost
 
 
@@ -125,7 +165,7 @@ def select(cfg, env, config_path, reader_args, used_cards, *, log=print):
         return cfg
     if cfg.get("arch") == "deepseek41" or cfg.get("backend") not in (None, "cuda", "metal"):
         return cfg
-    if cfg.get("replicas") or cfg.get("split_serve"):
+    if cfg.get("replicas") or cfg.get("split_serve") or cfg.get("gpu_none"):
         return cfg
     try:
         return _select(cfg, env, config_path, reader_args, used_cards, log)
@@ -186,7 +226,8 @@ def _select(cfg, env, config_path, reader_args, used_cards, log):
     if not isinstance(results, dict):
         results = {}
     deadline = time.monotonic() + TOTAL_SECONDS
-    for name, candidate, cenv, _card in candidates:
+    changed = False
+    for name, candidate, cenv, card in candidates:
         if name in results:
             continue
         left = deadline - time.monotonic()
@@ -194,10 +235,11 @@ def _select(cfg, env, config_path, reader_args, used_cards, log):
             break
         log("[strata] calibrating vision on " + name)
         try:
-            results[name] = probe(reader_args(candidate), cenv, min(left, 65 if name == "cpu" else 35))
+            results[name] = probe(reader_args(candidate), cenv, min(left, 65 if name == "cpu" else 35), card)
+            changed = True
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             log("[strata] vision probe skipped " + name + ": " + type(e).__name__)
-    if results:
+    if changed:
         _cache_write(cache, key, results)
     if "cpu" not in results:
         return cfg
