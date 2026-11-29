@@ -13,4 +13,5 @@ typedef int (*strata_vision_encode)(void *ctx, const char *image,
                                     char *error, size_t error_capacity);
 int strata_vision_run(void *ctx, int32_t width, strata_vision_encode encode);
 int strata_vision_calibrate(int argc, char **argv);
+int strata_vision_schedule(int argc, char **argv);
 }

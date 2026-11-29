@@ -197,6 +197,14 @@ static int legacy_run(NativeVision& state) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--runtime-schedule") == 0) {
+#ifdef STRATA_VISION_RUST
+        return strata_vision_schedule(argc, argv);
+#else
+        std::fprintf(stderr, "strata-vision: native scheduling requires Rust\n");
+        return 2;
+#endif
+    }
     if (argc > 1 && std::strcmp(argv[1], "--calibrate-placement") == 0) {
 #ifdef STRATA_VISION_RUST
         return strata_vision_calibrate(argc, argv);

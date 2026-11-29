@@ -10,6 +10,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "vision_scheduler.rs"]
+mod scheduler;
+
 const TTL: u64 = 7 * 86400;
 const TOTAL: Duration = Duration::from_secs(180);
 const RESERVE: u64 = 2048;
