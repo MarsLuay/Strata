@@ -1582,6 +1582,11 @@ class StrataEngine:
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
+            if eq and key in ("kv_alloc_cells", "kv_alloc_bytes", "kv_full_bytes", "kv_step_cells", "kv_next_bytes"):
+                try:
+                    self.info[key] = int(value)
+                except ValueError:
+                    pass
             if eq and key in ("chunk", "experts_streamed"):
                 try:
                     self.last[key] = int(value)
@@ -3680,6 +3685,26 @@ class Vision:
             self.proc.stdin.flush()
         return hint
 
+    def runtime_preflight(self, pressure):
+        """Release shared vision residency before language inference starts.
+        Caller holds the single-inference FIFO. Never run a probe generation.
+        """
+        if not getattr(self, "runtime_active", False) or getattr(self, "runtime_async", False):
+            return
+        with self.lock:
+            if not self.alive():
+                return
+            try:
+                self.proc.stdin.write(pressure + "\nPREDICT\n")
+                self.proc.stdin.flush()
+                reply = self._readline(15, "vision pressure preflight").strip()
+                if not reply.startswith("PREDICTED "):
+                    raise RuntimeError("invalid vision pressure preflight response")
+            except (OSError, RuntimeError, ValueError) as e:
+                # Do not retain a reader with an uncertain protocol state.
+                self._close_locked()
+                print(f"[strata] vision preflight unavailable: {e}", flush=True)
+
     def runtime_observe(self, measurement, prompt, output, prefill, decode, wall):
         if not measurement or not prefill or not decode or prompt <= 0 or output < 2:
             return
@@ -5382,6 +5407,10 @@ class Service:
         full = integer(vram.get("expert_cache_full_mib", info.get("expert_cache_full_mib")))
         values = ["PRESS", active, queued, max(held, live), ctx * slots, growth, cache, full,
                   fraction(last.get("hit_rate")), fraction(last.get("pcie_share"))]
+        allocation = [integer(info.get(k)) for k in ("kv_alloc_cells", "kv_alloc_bytes", "kv_full_bytes",
+                                                       "kv_step_cells", "kv_next_bytes")]
+        if allocation[0] and allocation[1] and allocation[2] and allocation[3]:
+            values.append("KV:" + ":".join(map(str, allocation)))
         tel = getattr(self, "telemetry", None)
         hardware = tel.snapshot().get("now", {}) if tel else {}
         gpus = hardware.get("gpus") or [{"index": getattr(self, "gpu_index", 0),
@@ -6640,6 +6669,8 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
+                        if getattr(self.vision, "runtime_active", False) and not getattr(self.vision, "runtime_async", False):
+                            self.vision.runtime_preflight(self._vision_pressure(len(ids), max_new)[0])
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()

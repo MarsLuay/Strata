@@ -30,6 +30,7 @@ struct Pressure {
     active: u32, queued: u32, kv_tokens: u64, kv_capacity: u64,
     kv_growth: u64, cache_mib: u64, cache_full_mib: u64,
     hit: Option<f64>, offload: Option<f64>, links: BTreeMap<u32, f64>,
+    kv_alloc_cells: u64, kv_alloc_bytes: u64, kv_full_bytes: u64, kv_step_cells: u64, kv_next_bytes: u64,
 }
 impl Pressure {
     fn demand(&self) -> u32 { self.active.saturating_add(self.queued).min(4) }
@@ -54,12 +55,22 @@ impl Pressure {
             kv_tokens: f[3].parse().ok()?, kv_capacity: f[4].parse().ok()?,
             kv_growth: f[5].parse().ok()?, cache_mib: f[6].parse().ok()?,
             cache_full_mib: f[7].parse().ok()?, hit: fraction(f[8]), offload: fraction(f[9]),
-            links: BTreeMap::new(),
+            links: BTreeMap::new(), ..Self::default()
         };
         // NVML reports MiB/s per direction; compare the busier direction to
         // the nominal link capacity. This is endpoint pressure, not a fabric map.
         for item in f.iter().skip(10) {
             let v: Vec<_> = item.split(':').collect();
+            if v.len() == 6 && v[0] == "KV" {
+                if let (Ok(cells), Ok(mapped), Ok(full), Ok(step), Ok(next)) =
+                    (v[1].parse::<u64>(), v[2].parse::<u64>(), v[3].parse::<u64>(), v[4].parse::<u64>(), v[5].parse::<u64>()) {
+                    if cells > 0 && step > 0 && mapped > 0 && full >= mapped && next <= full {
+                        p.kv_alloc_cells = cells; p.kv_alloc_bytes = mapped; p.kv_full_bytes = full;
+                        p.kv_step_cells = step; p.kv_next_bytes = next;
+                    }
+                }
+                continue;
+            }
             if v.len() != 5 { continue; }
             if let (Ok(i), Ok(rx), Ok(tx), Ok(gen), Ok(width)) =
                 (v[0].parse::<u32>(), v[1].parse::<f64>(), v[2].parse::<f64>(), v[3].parse::<u32>(), v[4].parse::<u32>()) {
@@ -71,9 +82,62 @@ impl Pressure {
         }
         Some(p)
     }
+    fn projected_growth_bytes(&self) -> Option<u64> {
+        if self.kv_alloc_cells == 0 || self.kv_step_cells == 0 { return None; }
+        let needed = self.kv_tokens.saturating_add(self.kv_growth).min(self.kv_capacity);
+        let cells = needed.saturating_sub(self.kv_alloc_cells);
+        if cells == 0 { return Some(0); }
+        let steps = cells.saturating_add(self.kv_step_cells - 1) / self.kv_step_cells;
+        // First step is exact at the last allocator observation. Later steps
+        // are forecast from that granularity and bounded by full mapping size.
+        Some(if steps == 1 { self.kv_next_bytes } else {
+            self.kv_next_bytes.saturating_mul(steps)
+                .min(self.kv_full_bytes.saturating_sub(self.kv_alloc_bytes))
+        })
+    }
     fn severe(&self) -> bool {
         self.kv_risk() >= 0.85 || self.cache_risk() >= 0.35 ||
         self.link_risk() >= 0.70 || self.demand() >= 2
+    }
+}
+
+// NVIDIA's topology matrix provides route classes, not measured switch
+// uplink bandwidth. Close PCIe relatives receive a contention penalty.
+#[derive(Default)]
+struct Topology { routes: BTreeMap<(u32, u32), String> }
+impl Topology {
+    fn parse(raw: &str) -> Self {
+        let mut topo = Self::default();
+        let gpu = |x: &str| x.strip_prefix("GPU").and_then(|s| s.parse::<u32>().ok());
+        let mut columns = Vec::new();
+        for line in raw.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.is_empty() { continue; }
+            if columns.is_empty() {
+                columns = fields.iter().map_while(|x| gpu(x)).collect();
+                continue;
+            }
+            let Some(row) = gpu(fields[0]) else { continue; };
+            for (&column, value) in columns.iter().zip(fields.iter().skip(1)) {
+                if ["PIX", "PXB", "PHB", "NODE", "SYS"].contains(value) {
+                    topo.routes.insert((row, column), (*value).to_owned());
+                }
+            }
+        }
+        topo
+    }
+    fn discover() -> Self {
+        let mut cmd = Command::new("nvidia-smi");
+        cmd.args(["topo", "-m"]);
+        capture(&mut cmd, Instant::now() + Duration::from_secs(4)).map(|s| Self::parse(&s)).unwrap_or_default()
+    }
+    fn contention(&self, index: u32, used: &BTreeSet<u32>, pressure: &Pressure) -> f64 {
+        used.iter().filter(|&&i| i != index).map(|&i| {
+            let route = self.routes.get(&(index, i)).map(String::as_str);
+            let weight = match route { Some("PIX") => 0.85, Some("PXB") => 0.65,
+                Some("PHB") => 0.4, Some("NODE") => 0.2, _ => 0.0 };
+            pressure.links.get(&i).copied().unwrap_or(0.0) * weight
+        }).sum::<f64>().min(1.0)
     }
 }
 
@@ -235,7 +299,7 @@ struct Scheduler {
     settings: Settings, candidates: Vec<Candidate>, reader: Option<Reader>,
     current: String, width: u32, policy: Policy, work: Bucket,
     pending: bool, async_safe: bool,
-    pressure: Pressure, profile_path: PathBuf, profile_key: String, dirty: bool,
+    pressure: Pressure, topology: Topology, profile_path: PathBuf, profile_key: String, dirty: bool,
 }
 impl Scheduler {
     fn new(settings: Settings, initial: &str, profile: &str) -> io::Result<Self> {
@@ -267,7 +331,7 @@ impl Scheduler {
         eprintln!("[strata] vision runtime: restored {} performance buckets", policy.stats.len());
         let mut scheduler = Self { settings, candidates, reader: None, current: "cpu".into(), width: 0,
             policy, work: bucket(1024, 128, 1), pending: false, async_safe,
-            pressure: Pressure::default(), profile_path, profile_key, dirty: false };
+            pressure: Pressure::default(), topology: Topology::discover(), profile_path, profile_key, dirty: false };
         let start = if scheduler.candidates.iter().any(|c| c.name == initial) { initial } else { "cpu" };
         if scheduler.open(start).is_err() { scheduler.open("cpu")?; }
         Ok(scheduler)
@@ -320,12 +384,16 @@ impl Scheduler {
             // Forecast extra headroom for growing KV and queued demand on
             // language GPUs. No invented bytes/token: use token occupancy
             // as a dimensionless risk and a conservative reserve margin.
-            let extra = if shared { (self.pressure.kv_risk().min(1.0) * 1024.0) as u64
-                + 256 * self.pressure.demand() as u64 } else { 0 };
-            let minimum = if own { 512 } else { RESERVE + 512 };
-            card.free >= minimum + extra &&
+            let extra = if shared {
+                self.pressure.projected_growth_bytes().map(|b| b.saturating_add((1 << 20) - 1) >> 20)
+                    .unwrap_or((self.pressure.kv_risk().min(1.0) * 1024.0) as u64)
+                    .saturating_add(256 * self.pressure.demand() as u64)
+            } else { 0 };
+            let minimum: u64 = if own { 512 } else { RESERVE + 512 };
+            card.free >= minimum.saturating_add(extra) &&
                 !(shared && self.pressure.severe()) &&
-                self.pressure.links.get(&card.index).copied().unwrap_or(0.0) < 0.85
+                self.pressure.links.get(&card.index).copied().unwrap_or(0.0)
+                    + self.topology.contention(card.index, &self.settings.used, &self.pressure) < 0.85
         };
         let eligible = |c: &Candidate| safe(c) && (c.name == self.current ||
             self.policy.failed_until.get(&c.name).copied().unwrap_or(0) <= self.policy.turns);
@@ -339,10 +407,29 @@ impl Scheduler {
                 let measured = self.policy.stats.get(&(c.name.clone(), self.work))
                     .map(|s| s.wall.value).unwrap_or(if c.gpu { 100_000.0 } else { 110_000.0 });
                 let link = c.card.as_ref().and_then(|x| self.pressure.links.get(&x.index)).copied().unwrap_or(0.0);
-                measured * (1.0 + link) + if c.name != self.current { 1000.0 } else { 0.0 }
+                let path = c.card.as_ref().map_or(0.0, |x| self.topology.contention(x.index, &self.settings.used, &self.pressure));
+                measured * (1.0 + link + path) + if c.name != self.current { 1000.0 } else { 0.0 }
             };
             score(a).total_cmp(&score(b))
         }).map(|c| c.name.clone()).unwrap_or_else(|| "cpu".into())
+    }
+    fn preflight(&mut self) -> bool {
+        // Host calls this only under its single-inference FIFO. Do not load
+        // another model for a text request: release residency and defer the
+        // destination load to the next uncached picture.
+        let Some(card) = self.candidates.iter().find(|c| c.name == self.current).and_then(|c| c.card.as_ref()) else { return false; };
+        if !self.settings.used.contains(&card.index) { return false; }
+        let fresh = nvidia_cards(Instant::now() + Duration::from_secs(4));
+        let low = fresh.iter().find(|x| x.uuid == card.uuid).map_or(false, |x| {
+            let need = self.pressure.projected_growth_bytes().map(|b| b.saturating_add((1 << 20) - 1) >> 20).unwrap_or(0);
+            x.free < 512u64.saturating_add(need)
+        });
+        if !low && !self.pressure.severe() { return false; }
+        if let Some(reader) = self.reader.take() { reader.stop(); }
+        eprintln!("[strata] proactive vision evacuation from {} before inference", self.current);
+        self.current = "cpu".into();
+        self.policy.last_switch = self.policy.turns;
+        true
     }
     fn observe(&mut self, line: &str) {
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -420,6 +507,11 @@ fn run(args: Vec<String>) -> io::Result<()> {
         if line == "QUIT" { break; }
         if line.starts_with("OBS ") { scheduler.observe(&line); continue; }
         if line.starts_with("PRESS ") { if let Some(p) = Pressure::parse(&line) { scheduler.pressure = p; } continue; }
+        if line == "PREDICT" {
+            writeln!(out, "PREDICTED {}", u8::from(scheduler.preflight()))?;
+            out.flush()?;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("BEGIN ") {
             let fields: Vec<_> = rest.split_whitespace().collect();
             if fields.len() == 3 {
@@ -483,6 +575,14 @@ mod tests {
         assert!(p.severe());
         let unknown = Pressure::parse("PRESS 0 0 0 0 0 0 0 -1 -1").unwrap();
         assert!(!unknown.severe());
+    }
+    #[test]
+    fn allocation_forecast_and_topology() {
+        let p = Pressure::parse("PRESS 0 0 8192 32768 8192 0 0 -1 -1 0:0:12000:3:16 KV:8192:1000000:4000000:8192:1000000").unwrap();
+        assert_eq!(p.projected_growth_bytes(), Some(1000000));
+        let t = Topology::parse(" GPU0 GPU1 GPU2 CPU Affinity\nGPU0 X PIX SYS 0-7\nGPU1 PIX X PHB 0-7\nGPU2 SYS PHB X 8-15\n");
+        assert!(t.contention(1, &BTreeSet::from([0]), &p) > 0.6);
+        assert_eq!(t.contention(2, &BTreeSet::from([0]), &p), 0.0);
     }
     #[test]
     fn runtime_profile_roundtrip() {

@@ -14131,6 +14131,21 @@ int main(int argc, char** argv) {
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
         strata::core::manifest::instance().write("ready");   // STRATA_MANIFEST (a no-op unless it is set)
+        // Exact elastic allocator counters, sampled on the engine thread.
+        // Fixed-size and streaming pools do not advertise these fields.
+        auto kv_pressure_fields = [&]() -> std::string {
+            if (!kvg.on) return "";
+            const int64_t cells = strata::core::qsa_kv_elastic_cells();
+            const int64_t target = std::min<int64_t>(o.max_context, cells + kvg.step);
+            const int64_t chunks = strata::core::qsa_kv_elastic_need(target);
+            const uint64_t next_bytes = (uint64_t) std::max<int64_t>(0, chunks) * strata::core::vmm_granularity();
+            return " kv_alloc_cells=" + std::to_string(cells) +
+                   " kv_alloc_bytes=" + std::to_string(strata::core::qsa_kv_elastic_mapped_bytes()) +
+                   " kv_full_bytes=" + std::to_string(strata::core::qsa_kv_elastic_full_bytes()) +
+                   " kv_step_cells=" + std::to_string(kvg.step) +
+                   " kv_next_bytes=" + std::to_string(next_bytes);
+        };
+        if (kvg.on) std::printf("INFO%s\n", kv_pressure_fields().c_str());
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
         std::string line;
@@ -19720,14 +19735,14 @@ int main(int argc, char** argv) {
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
+                        "experts_streamed=%lld%s\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt, (long long) req_chunk,
-                        (long long) (sp.chain_experts_streamed() - streamed0));
+                        (long long) (sp.chain_experts_streamed() - streamed0), kv_pressure_fields().c_str());
             std::fflush(stdout);
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
