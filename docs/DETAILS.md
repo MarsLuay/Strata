@@ -1008,6 +1008,10 @@ Source builds of the separate image reader use the Rust resident runtime automat
 
 Use `-DSTRATA_VISION_RUST=ON` when configuring the reader with CMake to require Rust, or `OFF` to retain the C++ compatibility runtime. `strata-vision --runtime` reports `rust-ffi` or `cpp`. The language server still uses the reader process for isolation; Python now only adapts the server configuration to the Rust placement command; the embedding file handoff to the language engine remains.
 
+### Memory-mapped vision embedding transport
+
+CUDA native generation advertises `vision_mapped=1` in INFO. The server creates a request-owned bundle of hardlinks to cached immutable SVE1 records (no concatenation or Python payload copy). The native engine maps records read-only and borrows row pointers until the generation command ends, with bounded record sizes, width, grid and token validation. Cache eviction cannot invalidate request-owned links. Older engines and filesystems without hardlinks retain the combined SVE1 transport; its Python copy uses bounded chunks. The native engine also maps legacy combined SVE1 files directly. This eliminates the host-side concatenation and vector copy, but still uses host-visible embeddings and the existing GPU upload. It is not CUDA IPC or GPU-to-GPU zero-copy.
+
 ### Adaptive runtime vision scheduling
 
 Automatic CUDA profiles with a known engine GPU set and a Rust-enabled reader use the native runtime scheduler when compatible. It maintains a bounded command queue, isolated reader processes and migration between image jobs. The scheduler records actual successful single-request image, prefill, decode and wall timings, comparing prompt and requested-output workload buckets and normalized inference costs. Exploitation requires at least a 12% observed wall-time improvement after three comparable observations; candidates with more than 20% prefill or decode regression are rejected for exploitation. Bounded exploration collects measurements. Failed starts roll back to the previous reader or CPU, with a retry cooldown.

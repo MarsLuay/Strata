@@ -199,13 +199,44 @@ def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
     return Path(vision_dir) / name
 
 
+def linked_embeddings(vision_dir: Path, parts: list) -> Path | None:
+    """Request-owned hardlinks to immutable SVE records, no payload copy.
+    Caller holds the vision cache lock. Fall back to the legacy transport
+    on filesystems without hardlinks or with incompatible path handling.
+    """
+    if not parts or len(parts) > 4096:
+        return None
+    bundle = None
+    try:
+        bundle = Path(tempfile.mkdtemp(prefix="req-", suffix=".svm", dir=vision_dir))
+        for i, part in enumerate(parts):
+            os.link(part, bundle / f"{i}.sve")
+        (bundle / "manifest").write_bytes(f"SVM1\n{len(parts)}".encode("ascii"))
+        return bundle
+    except OSError:
+        if bundle is not None:
+            shutil.rmtree(bundle, ignore_errors=True)
+        return None
+
+
+def release_embeddings(path) -> None:
+    path = Path(path)
+    if path.suffix == ".svm" and path.is_dir():
+        # Windows may briefly retain a mapped record after DONE. The vision
+        # directory is also cleaned on shutdown if removal is deferred.
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
 def write_temporary(path: Path, parts: list) -> None:
     """#874: write `parts` (files) one after the other into `path`; on Windows with FILE_ATTRIBUTE_TEMPORARY
     (os.O_SHORT_LIVED), so the file normally never reaches the drive before it is deleted."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_SHORT_LIVED", 0)
     with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
         for part in parts:
-            f.write(Path(part).read_bytes())
+            with Path(part).open("rb") as source:
+                shutil.copyfileobj(source, f, length=1 << 20)
 # #458: the trailing effort turn ("effort_position": "end"); low is the template's own sentence, medium (which the
 # template says nothing for: no xhigh sentence is medium there) says it, since the xhigh one stays at the top
 EFFORT_TURN = "<|im_start|>system\n{}<|im_end|>\n"
@@ -6319,12 +6350,18 @@ class Service:
                             items = list(getattr(v.runtime_samples, "items", []))
                             if len(items) == len(images):
                                 self.embeddings.vision_measure = (items, (time.perf_counter() - started_vision) * 1000, started_vision, hint)
-                        if independent:
-                            # Copy while cache entries are pinned by the lock.
-                            combined = combined_embeddings_path(v.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+                        mapped = str((getattr(self.engine, "info", {}) or {}).get("vision_mapped", 0)) == "1"
+                        if independent or mapped:
+                            # Pin records through request-owned hardlinks. An
+                            # older engine or unsupported FS uses the copy path.
+                            parts = [p for p, _ in encoded]
+                            combined = linked_embeddings(v.dir, parts) if mapped else None
+                            if combined is None:
+                                combined = combined_embeddings_path(v.dir, sum(Path(p).stat().st_size for p in parts))
+                                self.embeddings.path = combined
+                                write_temporary(combined, parts)
                             self.embeddings.path = combined
                             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-                            write_temporary(combined, [p for p, _ in encoded])
                     finally:
                         self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
@@ -6525,7 +6562,7 @@ class Service:
         then nothing else would.  The handler calls this when a request is done."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         if path is not None:
-            Path(path).unlink(missing_ok=True)
+            release_embeddings(path)
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
@@ -7114,7 +7151,7 @@ class Service:
                          "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
                 self._terminal_event_locked(request_id, event, finish)
             if emb:
-                Path(emb).unlink(missing_ok=True)
+                release_embeddings(emb)
         for ev in cut(parser.finish(finish)):
             yield "event", ev
         if parser.rescued or parser.refused:
