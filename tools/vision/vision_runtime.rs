@@ -192,6 +192,34 @@ mod tests {
             assert!(parse_enc(bad).is_none());
         }
     }
+    unsafe extern "C" fn mock_encode(
+        _ctx: *mut c_void, _image: *const c_char, sink: Sink, user: *mut c_void,
+        _error: *mut c_char, _capacity: usize,
+    ) -> c_int {
+        let values = [1.0f32, -2.0, 3.0, 4.0];
+        unsafe { sink(user, values.as_ptr(), 2, 2, 1, 2) }
+    }
+
+    #[test]
+    fn resident_protocol_calls_native_sink_and_writes_sve1() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("strata-vision-test-{}-{}.bin", std::process::id(), stamp);
+        let input = format!("INVALID\nENC image.png {}\nQUIT\n", name);
+        let mut reply = Vec::new();
+        serve(std::ptr::null_mut(), 2, mock_encode, input.as_bytes(), &mut reply).unwrap();
+        let bytes = std::fs::read(&name).unwrap();
+        std::fs::remove_file(&name).unwrap();
+        let reply = String::from_utf8(reply).unwrap();
+        assert!(reply.starts_with("READY 2\nERR expected: ENC <image> <output>\nOK 2 2 1 "));
+        let mut expected = Vec::new();
+        write_header(&mut expected, 2, 2, 1, 2).unwrap();
+        for value in [1.0f32, -2.0, 3.0, 4.0] {
+            expected.extend(value.to_le_bytes());
+        }
+        assert_eq!(bytes, expected);
+    }
+
     #[test]
     fn binary_header_and_dimensions() {
         let mut header = Vec::new();

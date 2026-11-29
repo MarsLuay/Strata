@@ -122,6 +122,18 @@ if(NOT STRATA_VISION_RUST STREQUAL "OFF")
       VERBATIM)
     add_custom_target(strata-vision-rust-build DEPENDS "${_rust_lib}")
     add_dependencies(strata-vision strata-vision-rust-build)
+    # Standalone protocol/FFI contract tests need neither llama weights nor GPUs.
+    set(_rust_test "${_rust_dir}/strata_vision_runtime_test${CMAKE_EXECUTABLE_SUFFIX}")
+    add_custom_command(OUTPUT "${_rust_test}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${_rust_dir}"
+      COMMAND "${STRATA_RUSTC}" --edition=2021 --test "${CMAKE_CURRENT_SOURCE_DIR}/vision_runtime.rs" -o "${_rust_test}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vision_runtime.rs"
+      VERBATIM)
+    add_custom_target(strata-vision-rust-test
+      COMMAND "${_rust_test}"
+      DEPENDS "${_rust_test}"
+      WORKING_DIRECTORY "${_rust_dir}"
+      VERBATIM)
     target_link_libraries(strata-vision PRIVATE "${_rust_lib}")
     if(MSVC)
       target_link_libraries(strata-vision PRIVATE advapi32 bcrypt kernel32 ntdll userenv ws2_32 dbghelp)
