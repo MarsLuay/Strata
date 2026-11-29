@@ -10274,7 +10274,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        cfg = with_component_engine(cfg)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
@@ -10288,6 +10288,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
         if cfg.get("vision"):
+            if not lazy:
+                from strata_control import vision_placement
+                cfg = vision_placement.select(cfg, env, a.config, Vision.reader_args, gpu_list(cfg),
+                                              log=lambda line: print(line, flush=True))
+            cfg = apply_vision_defaults(cfg)
             elastic = cfg["vision"].get("elastic") is True
             print("the vision encoder starts with the first picture (elastic) ..." if elastic else
                   "loading the vision encoder ..." if not lazy else

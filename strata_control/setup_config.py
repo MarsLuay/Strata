@@ -556,6 +556,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         if reader is not None:                          # AMD: the HIP reader with the CPU reader behind it, or the CPU reader
             from strata_control import vision_reader as VR
             cfg["vision"] = VR.vision_section(reader, cfg["vision"])
+        cfg["vision"]["placement"] = "manual" if a.vision in ("cpu", "gpu") else "auto"
         if vision == "cpu":
             cfg["vision"]["threads"] = vision_threads()
     elif a.vision_tokens is not None:

@@ -1002,6 +1002,10 @@ card's reader is `strata-vision-hip`; if it cannot start, the server starts the 
 A picture becomes up to 1,024 tokens of the context (a 640x480 photo: 300). The same picture sent again, as chat apps do on
 every turn, is encoded once.
 
+### Automatic measured vision placement
+
+New automatic CUDA and Metal profiles compare the CPU and eligible GPU readers before loading the language model. The comparison uses two local synthetic image encodes with the same token budget; unsupported or insufficient-memory devices are skipped. The score adds a conservative estimated expert-cache opportunity cost for GPUs used by the language model (default 120 seconds of text work per image, configurable as `vision.text_seconds_per_image`). Spare GPUs have no such penalty. Results are cached beside the model config and invalidated on changes to the model, reader, devices, driver, memory-pressure bucket or engine arguments. Explicit CPU/GPU selections and a pinned `cuda_device` bypass calibration. Existing profiles can set `vision.placement: "auto"`; `"manual"` keeps their selected reader. Lazy startup, DeepSeek's integrated tower, and other backends retain their existing behavior. This is an encoder benchmark and estimated text-side cost, not an end-to-end prefill/decode benchmark.
+
 ### Vision settings (the `"vision"` section of `strata-<model>.json`)
 
 | Setting | Effect |

@@ -331,6 +331,11 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         cfg.pop("vision", None)                              # the picture reader's own settings: the server adds --vision for them
     elif s.vision and "--vision" not in args:
         args.append("--vision")
+    if cfg.get("arch") != "deepseek41" and isinstance(cfg.get("vision"), dict):
+        if s.vision == "on":
+            cfg["vision"]["placement"] = "auto"
+        elif s.vision in ("gpu", "cpu"):
+            cfg["vision"]["placement"] = "manual"
     cfg["args"] = args
     return cfg
 

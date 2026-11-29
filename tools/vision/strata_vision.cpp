@@ -141,6 +141,18 @@ int main(int argc, char** argv) {
     llama_log_set(quiet_log, nullptr);
     mtmd_helper_log_set(quiet_log, nullptr);
     llama_backend_init();
+    if (gpu) {
+        bool found = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            found = found || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        }
+        if (!found) {
+            std::printf("ERR this picture reader found no GPU backend\\n");
+            std::fflush(stdout);
+            return 3;
+        }
+    }
 #if defined(STRATA_VISION_HIP) || defined(STRATA_VISION_SYCL)
 #ifdef STRATA_VISION_SYCL
 #define STRATA_VISION_BUILT_FOR "Intel GPUs"
