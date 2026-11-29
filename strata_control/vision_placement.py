@@ -83,3 +83,56 @@ def _native(cfg, env, config_path, used_cards, log):
     else:
         return cfg
     return {**cfg, "vision": chosen}
+
+
+def runtime_args(original, selected, vcfg, used_cards, config_path, env):
+    """Translate existing profile settings; Rust owns the scheduling policy."""
+    v = original.get("vision") or {}
+    used = sorted(set(int(i) for i in used_cards))
+    if (v.get("placement") != "auto" or v.get("runtime_scheduler") is False
+            or v.get("cuda_device") is not None or "elastic" in v
+            or selected.get("backend") not in (None, "cuda") or not used
+            or selected.get("arch") == "deepseek41" or selected.get("replicas")
+            or selected.get("split_serve") or selected.get("gpu_none")
+            or vcfg.get("elastic") is True):
+        return None
+    # Device set must match the engine's actual visibility. Unknown overrides
+    # cannot be used to certify that a GPU is independent.
+    if "CUDA_VISIBLE_DEVICES" in (selected.get("env") or {}):
+        return None
+    visible = env.get("CUDA_VISIBLE_DEVICES")
+    if visible is None or set(visible.split(",")) != set(map(str, used)):
+        return None
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    roles = selected.get("gpu_roles") or {}
+    off = sorted(int(i) for i, role in roles.items() if str(role).lower() == "off") if isinstance(roles, dict) else []
+    limit = vcfg.get("max_tokens")
+    if limit is None:
+        limit = 1024 if vcfg.get("gpu") else 300
+    if not isinstance(limit, int) or not 0 < limit <= 1024:
+        return None
+    cwd = Path(original.get("cwd") or ".")
+    exe = str((cwd / str(v.get("exe") or vcfg["exe"])).resolve())
+    if not Path(exe).is_file():
+        exe = str(Path(vcfg["exe"]).resolve())
+    cpu = str((cwd / str(vcfg.get("cpu_exe") or v.get("cpu_exe") or exe)).resolve())
+    initial = "cpu"
+    if vcfg.get("gpu"):
+        initial = "cuda:" + str(vcfg.get("cuda_device", visible.split(",")[0]))
+    args = [exe, "--runtime-schedule", "--cpu-exe", cpu, "--gpu-exe", exe,
+            "--mmproj", str(Path(vcfg["mmproj"]).resolve()), "--model", str(Path(vcfg["model"]).resolve()),
+            "--cache", str(Path(config_path).resolve().with_suffix(".vision-placement.v3.tsv")),
+            "--backend", "cuda", "--max-tokens", str(limit), "--min-tokens", str(vcfg.get("min_tokens") or 0),
+            "--threads", str(v.get("threads") or 0), "--used", ",".join(map(str, used)),
+            "--off", ",".join(map(str, off)), "--parallel", str(max(1, int(selected.get("parallel") or 1))),
+            "--text-seconds", str(max(0., float(v.get("text_seconds_per_image", 120)))), "--initial", initial]
+    if mask is not None:
+        args.extend(["--mask", mask])
+    try:
+        probe = subprocess.run([exe, "--runtime"], env=env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=5)
+        if probe.returncode or probe.stdout.strip() != "rust-ffi":
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return args

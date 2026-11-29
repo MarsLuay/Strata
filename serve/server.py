@@ -3287,6 +3287,11 @@ class Vision:
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
         args = self.reader_args(cfg)
+        runtime_args = cfg.get("_runtime_args")
+        self.runtime_async = False
+        self.runtime_active = False
+        self.runtime_observations = queue.Queue(maxsize=256)
+        self.runtime_samples = threading.local()
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
@@ -3295,12 +3300,16 @@ class Vision:
         # processor instead of ending the launch (owner, 2026-11-10); the person's image limit stays
         cpu = vision_reader.cpu_fallback(cfg, same_program=True)
         self.fallback = (self.reader_args(cpu), log, env) if cpu else None
+        if runtime_args:
+            # Native scheduler failure falls back to the configured CPU reader.
+            self.fallback = self.fallback or self.spawn
+            self.spawn = (runtime_args, log, env)
         self.gpu_spawn, self.cpu_spawn = self.spawn, self.fallback   # an on-demand reader tries the GPU one again at every start
         self.on_cpu = False                             # the CPU reader is what runs (the GPU one did not start, or there was no room)
         self.cpu_note = None                            # why, in words for the person (strata_control/reader_room.py), when the card had no room
         self.proc = None
         self.stopped = True
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
@@ -3452,6 +3461,8 @@ class Vision:
             room = reader_room.find((line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)).splitlines())
             raise (VisionNoRoom(message, room) if room else RuntimeError(message))
         self.stopped = False
+        self.runtime_active = "--runtime-schedule" in args and " ASYNC " in line
+        self.runtime_async = self.runtime_active and line.strip().endswith("ASYNC 1")
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3555,6 +3566,10 @@ class Vision:
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
+        with self.lock:
+            self._restart_locked()
+
+    def _restart_locked(self):
         if self.proc is not None:
             try:
                 self.proc.kill()
@@ -3648,6 +3663,36 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
+    def runtime_begin(self, prompt, output, images):
+        """Forward bounded feedback and workload hints to the native worker."""
+        self.runtime_samples.items = []
+        hint = (max(1, int(prompt)), max(1, int(output or 128)), max(1, images))
+        if self.runtime_active and self.alive():
+            for _ in range(64):
+                try:
+                    sample = self.runtime_observations.get_nowait()
+                except queue.Empty:
+                    break
+                self.proc.stdin.write(sample + "\n")
+            self.proc.stdin.write("BEGIN %d %d %d\n" % hint)
+            self.proc.stdin.flush()
+        return hint
+
+    def runtime_observe(self, measurement, prompt, output, prefill, decode, wall):
+        if not measurement or not prefill or not decode or prompt <= 0 or output < 2:
+            return
+        items, encode_ms, started, hint = measurement
+        if not items or len({x[0] for x in items}) != 1:
+            return
+        name = items[0][0]
+        # No blocking process I/O while the engine holds its request lock.
+        line = (f"OBS {name} {hint[0]} {hint[1]} {hint[2]} {prompt} {output} "
+                f"{encode_ms:.3f} {prefill:.3f} {decode:.3f} {wall:.3f}")
+        try:
+            self.runtime_observations.put_nowait(line)
+        except queue.Full:
+            pass
+
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
@@ -3686,7 +3731,12 @@ class Vision:
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
-            self.cache[key] = (out, int(line.split()[1]))
+            fields = line.split()
+            if getattr(self, "runtime_active", False) and len(fields) == 6:
+                samples = getattr(self.runtime_samples, "items", None)
+                if samples is not None:
+                    samples.append((fields[5], int(fields[1])))
+            self.cache[key] = (out, int(fields[1]))
             self.warn_if_over_limit(self.cache[key][1])
             held = {str(p) for p in keep} | {str(out)}
             for old in list(self.cache):                               # oldest first, but never one still in use
@@ -3706,6 +3756,11 @@ class Vision:
                   "tokens' from the reader's log with the report", flush=True)
 
     def close(self):
+        with self.lock:
+            self._close_locked()
+
+    def _close_locked(self):
+        self.runtime_active = self.runtime_async = False
         proc, self.proc = self.proc, None
         if proc is None:
             self.stopped = True
@@ -6043,6 +6098,7 @@ class Service:
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
+        self.embeddings.vision_measure = None
         images = images_of(messages)
         ds_pics = False                                  # DeepSeek pictures (the engine's own tower): the file is already written
         if images:
@@ -6076,14 +6132,36 @@ class Service:
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
-            with self._turn(cancel):
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up()
-                try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
+            v = self.vision
+            # Only the native handshake can authorize overlap. Recheck it
+            # after taking the vision lock in case a restart changed the mode.
+            independent = bool(getattr(v, "runtime_async", False) and v.alive())
+            with (contextlib.nullcontext() if independent else self._turn(cancel)):
+                with (v.lock if isinstance(v, Vision) else contextlib.nullcontext()):
+                    if independent and not (v.alive() and v.runtime_async):
+                        raise EngineStarting("the independent vision reader is restarting; retry shortly")
+                    if not independent and not (hasattr(v, "all_cached") and v.all_cached(images)):
+                        self._vision_up()
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    measured = bool(getattr(v, "runtime_active", False))
+                    started_vision = time.perf_counter()
+                    hint = v.runtime_begin(len(ids), max_new, len(images)) if measured else None
+                    try:
+                        encoded = (v.encode_all(images, cancel) if hasattr(v, "encode_all")
+                                   else [v.encode(src) for src in images])
+                        if measured:
+                            items = list(getattr(v.runtime_samples, "items", []))
+                            if len(items) == len(images):
+                                self.embeddings.vision_measure = (items, (time.perf_counter() - started_vision) * 1000, started_vision, hint)
+                        if independent:
+                            # Copy while cache entries are pinned by the lock.
+                            combined = combined_embeddings_path(v.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+                            self.embeddings.path = combined
+                            self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
+                            write_temporary(combined, [p for p, _ in encoded])
+                    finally:
+                        self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -6134,7 +6212,7 @@ class Service:
             print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                   f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
             max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-        if images:
+        if images and self.embeddings.path is None:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
             # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
@@ -6412,6 +6490,7 @@ class Service:
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
+        vision_measure, self.embeddings.vision_measure = getattr(self.embeddings, "vision_measure", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
@@ -6792,6 +6871,13 @@ class Service:
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
+                            if (vision_measure and not par and not admission_rejected and not cancel.is_set()
+                                    and finish in ("stop", "length", "tool_calls") and segments
+                                    and hasattr(self.vision, "runtime_observe")):
+                                self.vision.runtime_observe(vision_measure, max(0, seen - (last.get("reused") or 0)),
+                                                            last.get("generated") or 0, last.get("prompt_ms"),
+                                                            last.get("decode_ms"),
+                                                            (time.perf_counter() - vision_measure[2]) * 1000)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -10288,8 +10374,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
         if cfg.get("vision"):
+            original_vision_cfg = {**cfg, "vision": dict(cfg["vision"])}
+            from strata_control import vision_placement
             if not lazy:
-                from strata_control import vision_placement
                 cfg = vision_placement.select(cfg, env, a.config, Vision.reader_args, gpu_list(cfg),
                                               log=lambda line: print(line, flush=True))
             cfg = apply_vision_defaults(cfg)
@@ -10309,6 +10396,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
+            try:
+                runtime = vision_placement.runtime_args(original_vision_cfg, cfg, vcfg, gpu_list(cfg), a.config, env)
+            except (ValueError, TypeError, OSError, KeyError):
+                runtime = None
+            if runtime:
+                vcfg["_runtime_args"] = runtime
             vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
                             env=vision_env(cfg, env), lazy=lazy)
         print("model unloaded; the first request loads it ..." if lazy else

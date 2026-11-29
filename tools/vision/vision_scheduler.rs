@@ -32,11 +32,11 @@ struct Policy {
     failed_until: BTreeMap<String, u64>,
 }
 impl Policy {
-    fn observe(&mut self, name: &str, prompt: u32, output: u32, images: u32,
+    fn observe(&mut self, name: &str, work: Bucket, prompt: u32, output: u32, images: u32,
                encode: f64, prefill: f64, decode: f64, wall: f64) {
         if prompt == 0 || output < 2 || images == 0 ||
             ![encode, prefill, decode, wall].iter().all(|x| x.is_finite() && *x > 0.0) { return; }
-        let key = (name.to_owned(), bucket(prompt, output, images));
+        let key = (name.to_owned(), work);
         if !self.stats.contains_key(&key) && self.stats.len() >= MAX_OBSERVATIONS {
             if let Some(k) = self.stats.keys().next().cloned() { self.stats.remove(&k); }
         }
@@ -185,11 +185,11 @@ impl Scheduler {
     }
     fn observe(&mut self, line: &str) {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 9 || fields[0] != "OBS" || !self.candidates.iter().any(|c| c.name == fields[1]) { return; }
-        if let (Ok(prompt), Ok(output), Ok(images), Ok(enc), Ok(pp), Ok(tg), Ok(wall)) =
-            (fields[2].parse(), fields[3].parse(), fields[4].parse(), fields[5].parse(),
-             fields[6].parse(), fields[7].parse(), fields[8].parse()) {
-            self.policy.observe(fields[1], prompt, output, images, enc, pp, tg, wall);
+        if fields.len() != 11 || fields[0] != "OBS" || !self.candidates.iter().any(|c| c.name == fields[1]) { return; }
+        if let (Ok(hint_prompt), Ok(hint_output), Ok(images), Ok(prompt), Ok(output), Ok(enc), Ok(pp), Ok(tg), Ok(wall)) =
+            (fields[2].parse(), fields[3].parse(), fields[4].parse(), fields[5].parse(), fields[6].parse(),
+             fields[7].parse(), fields[8].parse(), fields[9].parse(), fields[10].parse()) {
+            self.policy.observe(fields[1], bucket(hint_prompt, hint_output, images), prompt, output, images, enc, pp, tg, wall);
         }
     }
     fn encode(&mut self, line: &str) -> String {
@@ -287,12 +287,12 @@ mod tests {
     fn compares_matched_work_and_rejects_decode_regression() {
         let mut p = Policy::default(); p.turns = 7;
         for _ in 0..MIN_SAMPLES {
-            p.observe("cpu", 1024, 128, 1, 2000., 1000., 1000., 4000.);
-            p.observe("cuda:1", 1024, 128, 1, 100., 1000., 1500., 2600.);
+            p.observe("cpu", bucket(1024, 128, 1), 1024, 128, 1, 2000., 1000., 1000., 4000.);
+            p.observe("cuda:1", bucket(1024, 128, 1), 1024, 128, 1, 100., 1000., 1500., 2600.);
         }
         let b = bucket(1024, 128, 1);
         assert_eq!(p.choose("cpu", &candidates(), b), "cpu");
-        for _ in 0..20 { p.observe("cuda:1", 1024, 128, 1, 100., 1000., 900., 2000.); }
+        for _ in 0..20 { p.observe("cuda:1", bucket(1024, 128, 1), 1024, 128, 1, 100., 1000., 900., 2000.); }
         assert_eq!(p.choose("cpu", &candidates(), b), "cuda:1");
         assert_eq!(p.choose("cpu", &candidates(), bucket(32768, 128, 1)), "cpu");
     }
