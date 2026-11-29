@@ -197,6 +197,14 @@ static int legacy_run(NativeVision& state) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--calibrate-placement") == 0) {
+#ifdef STRATA_VISION_RUST
+        return strata_vision_calibrate(argc, argv);
+#else
+        std::fprintf(stderr, "strata-vision: native calibration requires Rust\n");
+        return 2;
+#endif
+    }
 #if defined(_WIN32) && defined(STRATA_VISION_HIP)
     // hipblas.dll is delay-loaded (tools/vision/CMakeLists.txt): it and the ROCm DLLs behind it (rocblas.dll finds its kernel
     // library and ../.kpack beside itself) stay in rocm\bin of the engine package, which is not on the DLL search path of a

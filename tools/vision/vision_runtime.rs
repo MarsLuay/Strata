@@ -6,6 +6,8 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod vision_placement;
+
 type Sink = unsafe extern "C" fn(*mut c_void, *const f32, i32, i32, i32, i32) -> c_int;
 type Encode = unsafe extern "C" fn(
     *mut c_void, *const c_char, Sink, *mut c_void, *mut c_char, usize,
