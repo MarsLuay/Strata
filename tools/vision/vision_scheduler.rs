@@ -327,6 +327,7 @@ struct Scheduler {
     current: String, width: u32, policy: Policy, work: Bucket,
     pending: bool, async_safe: bool,
     pressure: Pressure, topology: Topology, profile_path: PathBuf, profile_key: String, dirty: bool,
+    last_warm: Option<Instant>,
 }
 impl Scheduler {
     fn new(settings: Settings, initial: &str, profile: &str) -> io::Result<Self> {
@@ -358,12 +359,16 @@ impl Scheduler {
         eprintln!("[strata] vision runtime: restored {} performance buckets", policy.stats.len());
         let mut scheduler = Self { settings, candidates, reader: None, current: "cpu".into(), width: 0,
             policy, work: bucket(1024, 128, 1), pending: false, async_safe,
-            pressure: Pressure::default(), topology: Topology::discover(), profile_path, profile_key, dirty: false };
+            pressure: Pressure::default(), topology: Topology::discover(), profile_path, profile_key, dirty: false,
+            last_warm: None };
         let start = if scheduler.candidates.iter().any(|c| c.name == initial) { initial } else { "cpu" };
         if scheduler.open(start).is_err() { scheduler.open("cpu")?; }
         Ok(scheduler)
     }
     fn open(&mut self, name: &str) -> io::Result<()> {
+        self.open_for(name, Duration::from_secs(35))
+    }
+    fn open_for(&mut self, name: &str, limit: Duration) -> io::Result<()> {
         let c = self.candidates.iter().find(|c| c.name == name).ok_or_else(|| invalid("unknown vision placement"))?;
         if let Some(card) = &c.card {
             let fresh = nvidia_cards(Instant::now() + Duration::from_secs(5)).into_iter().find(|x| x.uuid == card.uuid)
@@ -371,7 +376,7 @@ impl Scheduler {
             if fresh.free < RESERVE + 512 { return Err(invalid("GPU lacks vision headroom")); }
         }
         let start = Instant::now();
-        let reader = Reader::start(&self.settings, c, start + Duration::from_secs(35))?;
+        let reader = Reader::start(&self.settings, c, start + limit)?;
         if self.width != 0 && reader.width != self.width { return Err(invalid("embedding width changed")); }
         self.policy.loads.entry(name.to_owned()).or_default().add(start.elapsed().as_secs_f64() * 1000.0);
         self.dirty = true;
@@ -455,6 +460,51 @@ impl Scheduler {
             score(a).total_cmp(&score(b))
         }).map(|c| c.name.clone()).unwrap_or_else(|| "cpu".into())
     }
+    fn warm(&mut self) {
+        // WARM is a best-effort, no-response idle hint. Only pre-load a
+        // spare GPU; never occupy a language device behind the server FIFO.
+        if self.reader.is_some() || self.pending || self.pressure.demand() != 0 ||
+            self.pressure.link_risk() >= 0.70 ||
+            self.last_warm.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.last_warm = Some(Instant::now());
+        let fresh = nvidia_cards(Instant::now() + Duration::from_secs(3));
+        let choice = self.candidates.iter().filter(|c| {
+            let Some(card) = &c.card else { return false; };
+            if self.settings.used.contains(&card.index) ||
+                self.policy.failed_until.get(&c.name).copied().unwrap_or(0) > self.policy.turns {
+                return false;
+            }
+            // Only prewarm devices with a measured fast startup. Long or
+            // unknown loads remain on demand to limit admission interference.
+            if !self.policy.loads.get(&c.name).is_some_and(|m| m.n > 0 && m.value <= 5000.0) {
+                return false;
+            }
+            fresh.iter().any(|x| x.uuid == card.uuid && x.free >= RESERVE + 1024) &&
+                self.topology.contention(card.index, &self.settings.used, &self.pressure) < 0.50
+        }).min_by(|a, b| {
+            let score = |c: &Candidate| {
+                let startup = self.policy.loads.get(&c.name).map_or(5000., |m| m.value);
+                let wall = self.policy.stats.get(&(c.name.clone(), self.work))
+                    .map_or(100_000., |s| s.wall.value);
+                startup + wall
+            };
+            score(a).total_cmp(&score(b))
+        }).map(|c| c.name.clone());
+        if let Some(name) = choice {
+            match self.open_for(&name, Duration::from_secs(6)) {
+                Ok(()) => {
+                    self.policy.last_switch = self.policy.turns;
+                    eprintln!("[strata] vision idle preload ready on {}", name);
+                }
+                Err(e) => {
+                    self.policy.failed(&name);
+                    eprintln!("[strata] vision idle preload deferred on {}: {}", name, e);
+                }
+            }
+        }
+    }
     fn preflight(&mut self) -> Option<(u32, u64)> {
         // Host calls this only under its single-inference FIFO. Do not load
         // another model for a text request: release residency and defer the
@@ -477,6 +527,7 @@ impl Scheduler {
         let freed = before.zip(after).map_or(0, |(a, b)| b.saturating_sub(a));
         eprintln!("[strata] proactive vision evacuation from {} before inference ({} MiB observed free)", self.current, freed);
         self.current = "cpu".into();
+        self.pending = false;
         self.policy.last_switch = self.policy.turns;
         self.save();
         Some((card.index, freed))
@@ -543,7 +594,7 @@ fn run(args: Vec<String>) -> io::Result<()> {
     let profile = args.chunks_exact(2).find(|p| p[0] == "--profile-key").map(|p| p[1].as_str()).unwrap_or("");
     let mut scheduler = Scheduler::new(settings(&args)?, &initial, profile)?;
     let mut out = BufWriter::new(io::stdout().lock());
-    writeln!(out, "READY {} ASYNC {}", scheduler.width, u8::from(scheduler.async_safe))?;
+    writeln!(out, "READY {} WARM 1 ASYNC {}", scheduler.width, u8::from(scheduler.async_safe))?;
     out.flush()?;
     let (tx, rx) = mpsc::sync_channel::<String>(32);
     thread::spawn(move || {
@@ -557,6 +608,7 @@ fn run(args: Vec<String>) -> io::Result<()> {
         if line == "QUIT" { break; }
         if line.starts_with("OBS ") { scheduler.observe(&line); continue; }
         if line.starts_with("PRESS ") { if let Some(p) = Pressure::parse(&line) { scheduler.pressure = p; } continue; }
+        if line == "WARM" { scheduler.warm(); continue; }
         if line == "PREDICT" {
             match scheduler.preflight() {
                 Some((index, freed)) => writeln!(out, "PREDICTED 1 {} {}", index, freed)?,

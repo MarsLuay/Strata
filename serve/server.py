@@ -3295,6 +3295,8 @@ class Vision:
         runtime_args = cfg.get("_runtime_args")
         self.runtime_async = False
         self.runtime_active = False
+        self.runtime_warm = False
+        self.runtime_idle_stop = threading.Event()
         self.runtime_observations = queue.Queue(maxsize=256)
         self.runtime_samples = threading.local()
         self.dir = self.work_dir()
@@ -3468,6 +3470,7 @@ class Vision:
         self.stopped = False
         self.runtime_active = "--runtime-schedule" in args and " ASYNC " in line
         self.runtime_async = self.runtime_active and line.strip().endswith("ASYNC 1")
+        self.runtime_warm = self.runtime_active and " WARM 1 " in line
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3796,7 +3799,7 @@ class Vision:
 
     def _close_locked(self):
         was_runtime = getattr(self, "runtime_active", False)
-        self.runtime_active = self.runtime_async = False
+        self.runtime_active = self.runtime_async = self.runtime_warm = False
         proc, self.proc = self.proc, None
         if proc is None:
             self.stopped = True
@@ -3826,6 +3829,8 @@ class Vision:
     def shutdown(self):
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
         /tmp that is RAM) goes with it instead of piling up with every start.  unload() keeps it for the restart."""
+        if hasattr(self, "runtime_idle_stop"):
+            self.runtime_idle_stop.set()
         self.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
@@ -5551,6 +5556,34 @@ class Service:
 
     def start_vision_idle(self):
         v = self.vision
+        if getattr(v, "runtime_warm", False):
+            # The native worker owns reader startup. The server only sends a
+            # non-blocking-admission hint while there is no active/queued work.
+            def runtime_idle():
+                while not v.runtime_idle_stop.wait(15):
+                    age = time.time() - self.last_image_at
+                    if not 5 <= age <= 90 or not self.loaded():
+                        continue
+                    if not self.fifo.acquire(blocking=False):
+                        continue
+                    try:
+                        with self.status_lock:
+                            busy = bool(self.status.get("busy") or self.status.get("queued") or self.live_reqs)
+                        if busy or not v.lock.acquire(blocking=False):
+                            continue
+                        try:
+                            if v.runtime_warm and v.alive():
+                                pressure, demand = self._vision_pressure(0, 0)
+                                if not demand:
+                                    v.proc.stdin.write(pressure + "\nWARM\n")
+                                    v.proc.stdin.flush()
+                        except (OSError, ValueError):
+                            pass
+                        finally:
+                            v.lock.release()
+                    finally:
+                        self.fifo.release()
+            threading.Thread(target=runtime_idle, daemon=True, name="vision-idle-preload").start()
         if not getattr(v, "elastic", False):
             return
         print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
