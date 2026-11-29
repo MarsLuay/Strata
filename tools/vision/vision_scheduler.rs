@@ -6,6 +6,8 @@ use std::io::BufWriter;
 const MIN_SAMPLES: u32 = 3;
 const SWITCH_INTERVAL: u64 = 4;
 const MAX_OBSERVATIONS: usize = 256;
+const PROFILE_TTL: u64 = 30 * 86400;
+const PROFILE_VERSION: &str = "vision-runtime-v1";
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Mean { n: u32, value: f64 }
@@ -19,10 +21,62 @@ impl Mean {
 #[derive(Clone, Copy, Debug, Default)]
 struct Stats { wall: Mean, encode: Mean, prefill: Mean, decode: Mean }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Bucket(u32, u32, u32);
+struct Bucket(u32, u32, u32, u32);
 fn bucket(prompt: u32, output: u32, images: u32) -> Bucket {
-    Bucket(prompt.max(1).ilog2(), output.max(1).ilog2(), images.clamp(1, 8))
+    Bucket(prompt.max(1).ilog2(), output.max(1).ilog2(), images.clamp(1, 8), 0)
 }
+#[derive(Clone, Debug, Default)]
+struct Pressure {
+    active: u32, queued: u32, kv_tokens: u64, kv_capacity: u64,
+    kv_growth: u64, cache_mib: u64, cache_full_mib: u64,
+    hit: Option<f64>, offload: Option<f64>, links: BTreeMap<u32, f64>,
+}
+impl Pressure {
+    fn demand(&self) -> u32 { self.active.saturating_add(self.queued).min(4) }
+    fn kv_risk(&self) -> f64 {
+        if self.kv_capacity == 0 { return 0.0; }
+        (self.kv_tokens.saturating_add(self.kv_growth) as f64 / self.kv_capacity as f64).min(2.0)
+    }
+    fn cache_risk(&self) -> f64 {
+        let shrink = if self.cache_full_mib > 0 {
+            1.0 - (self.cache_mib as f64 / self.cache_full_mib as f64).min(1.0)
+        } else { 0.0 };
+        let miss = self.hit.map_or(0.0, |h| 1.0 - h);
+        shrink.max(miss).max(self.offload.unwrap_or(0.0))
+    }
+    fn link_risk(&self) -> f64 { self.links.values().copied().fold(0.0, f64::max) }
+    fn parse(line: &str) -> Option<Self> {
+        let f: Vec<_> = line.split_whitespace().collect();
+        if f.len() < 10 || f[0] != "PRESS" { return None; }
+        let fraction = |s: &str| s.parse::<f64>().ok().filter(|x| x.is_finite() && (0.0..=1.0).contains(x));
+        let mut p = Self {
+            active: f[1].parse().ok()?, queued: f[2].parse().ok()?,
+            kv_tokens: f[3].parse().ok()?, kv_capacity: f[4].parse().ok()?,
+            kv_growth: f[5].parse().ok()?, cache_mib: f[6].parse().ok()?,
+            cache_full_mib: f[7].parse().ok()?, hit: fraction(f[8]), offload: fraction(f[9]),
+            links: BTreeMap::new(),
+        };
+        // NVML reports MiB/s per direction; compare the busier direction to
+        // the nominal link capacity. This is endpoint pressure, not a fabric map.
+        for item in f.iter().skip(10) {
+            let v: Vec<_> = item.split(':').collect();
+            if v.len() != 5 { continue; }
+            if let (Ok(i), Ok(rx), Ok(tx), Ok(gen), Ok(width)) =
+                (v[0].parse::<u32>(), v[1].parse::<f64>(), v[2].parse::<f64>(), v[3].parse::<u32>(), v[4].parse::<u32>()) {
+                let lane = match gen { 1 => 238., 2 => 477., 3 => 939., 4 => 1878., 5 => 3755., 6 => 7500., _ => 0. };
+                if lane > 0. && width > 0 && rx.is_finite() && tx.is_finite() && rx >= 0. && tx >= 0. {
+                    p.links.insert(i, (rx.max(tx) / (lane * width as f64)).min(2.0));
+                }
+            }
+        }
+        Some(p)
+    }
+    fn severe(&self) -> bool {
+        self.kv_risk() >= 0.85 || self.cache_risk() >= 0.35 ||
+        self.link_risk() >= 0.70 || self.demand() >= 2
+    }
+}
+
 #[derive(Default)]
 struct Policy {
     stats: BTreeMap<(String, Bucket), Stats>,
@@ -68,6 +122,55 @@ impl Policy {
             }
         }
         if best.1 < base.wall.value * 0.88 { best.0 } else { current.into() }
+    }
+    fn load(path: &Path, key: &str, candidates: &[Candidate]) -> Self {
+        let mut p = Self::default();
+        let Ok(meta) = fs::metadata(path) else { return p; };
+        if meta.len() > 1_048_576 { return p; }
+        let Ok(raw) = fs::read_to_string(path) else { return p; };
+        let mut lines = raw.lines();
+        if lines.next() != Some(key) { return p; }
+        let Some(stamp) = lines.next().and_then(|x| x.parse::<u64>().ok()) else { return p; };
+        if stamp > now() || now() - stamp >= PROFILE_TTL { return p; }
+        for line in lines.take(MAX_OBSERVATIONS) {
+            let f: Vec<_> = line.split('\t').collect();
+            if f.len() != 13 || !candidates.iter().any(|c| c.name == f[0]) { continue; }
+            let parsed = (|| -> Option<(Bucket, Stats)> {
+                let b = Bucket(f[1].parse().ok()?, f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
+                if b.0 > 31 || b.1 > 31 || !(1..=8).contains(&b.2) || b.3 > 4 { return None; }
+                let mean = |i: usize| -> Option<Mean> {
+                    let n: u32 = f[i].parse().ok()?;
+                    let value: f64 = f[i + 1].parse().ok()?;
+                    (n > 0 && value.is_finite() && value > 0.0).then_some(Mean { n, value })
+                };
+                Some((b, Stats { wall: mean(5)?, encode: mean(7)?, prefill: mean(9)?, decode: mean(11)? }))
+            })();
+            if let Some((b, stats)) = parsed {
+                p.stats.insert((f[0].to_owned(), b), stats);
+                let n = p.total.entry(f[0].to_owned()).or_default();
+                *n = n.saturating_add(stats.wall.n);
+            }
+        }
+        p
+    }
+    fn save(&self, path: &Path, key: &str) -> io::Result<()> {
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+        let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        let result = (|| {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            writeln!(file, "{}\n{}", key, now())?;
+            for ((name, b), s) in &self.stats {
+                write!(file, "{}\t{}\t{}\t{}\t{}", name, b.0, b.1, b.2, b.3)?;
+                for m in [s.wall, s.encode, s.prefill, s.decode] { write!(file, "\t{}\t{}", m.n, m.value)?; }
+                writeln!(file)?;
+            }
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)
+        })();
+        let _ = fs::remove_file(tmp);
+        result
     }
     fn failed(&mut self, name: &str) {
         self.failed_until.insert(name.into(), self.turns.saturating_add(16));
@@ -132,9 +235,10 @@ struct Scheduler {
     settings: Settings, candidates: Vec<Candidate>, reader: Option<Reader>,
     current: String, width: u32, policy: Policy, work: Bucket,
     pending: bool, async_safe: bool,
+    pressure: Pressure, profile_path: PathBuf, profile_key: String, dirty: bool,
 }
 impl Scheduler {
-    fn new(settings: Settings, initial: &str) -> io::Result<Self> {
+    fn new(settings: Settings, initial: &str, profile: &str) -> io::Result<Self> {
         if settings.backend != "cuda" || settings.used.is_empty() {
             return Err(invalid("runtime scheduling requires a known CUDA engine device set"));
         }
@@ -144,13 +248,26 @@ impl Scheduler {
             .map_or(false, |i| settings.used.contains(&i));
         let spare = cards.iter().any(|c| !settings.used.contains(&c.index) && c.free >= RESERVE + 512);
         let async_safe = spare && !shared_initial;
+        if settings.parallel > 1 && !async_safe {
+            return Err(invalid("batched inference requires isolated vision devices"));
+        }
         let mut candidates = vec![Candidate { name: "cpu".into(), gpu: false, card: None }];
         cards.sort_by_key(|c| (settings.used.contains(&c.index), std::cmp::Reverse(c.free), c.index));
         for c in cards.into_iter().filter(|c| !async_safe || !settings.used.contains(&c.index)).take(MAX_CARDS) {
             candidates.push(Candidate { name: format!("cuda:{}", c.index), gpu: true, card: Some(c) });
         }
+        // Reuse the startup fingerprint machinery, excluding transient free
+        // VRAM: pressure varies every request and is handled by the predictor.
+        let mut identity: Vec<_> = candidates.iter().filter_map(|c| c.card.clone()).collect();
+        identity.sort_by_key(|c| c.index);
+        for c in &mut identity { c.free = 0; }
+        let profile_key = key(&settings, &identity, &format!("{PROFILE_VERSION}:{profile}")).unwrap_or_default();
+        let profile_path = settings.cache.with_extension("runtime-v1.tsv");
+        let policy = if profile_key.is_empty() { Policy::default() } else { Policy::load(&profile_path, &profile_key, &candidates) };
+        eprintln!("[strata] vision runtime: restored {} performance buckets", policy.stats.len());
         let mut scheduler = Self { settings, candidates, reader: None, current: "cpu".into(), width: 0,
-            policy: Policy::default(), work: bucket(1024, 128, 1), pending: false, async_safe };
+            policy, work: bucket(1024, 128, 1), pending: false, async_safe,
+            pressure: Pressure::default(), profile_path, profile_key, dirty: false };
         let start = if scheduler.candidates.iter().any(|c| c.name == initial) { initial } else { "cpu" };
         if scheduler.open(start).is_err() { scheduler.open("cpu")?; }
         Ok(scheduler)
@@ -181,22 +298,80 @@ impl Scheduler {
         }
     }
     fn begin(&mut self, prompt: u32, output: u32, images: u32) {
-        self.work = bucket(prompt, output, images); self.pending = true;
+        self.work = bucket(prompt, output, images);
+        self.work.3 = self.pressure.demand();
+        self.pending = true;
+    }
+    fn save(&mut self) {
+        if self.dirty && !self.profile_key.is_empty() {
+            match self.policy.save(&self.profile_path, &self.profile_key) {
+                Ok(()) => self.dirty = false,
+                Err(e) => eprintln!("[strata] vision runtime profile: {}", e),
+            }
+        }
+    }
+    fn predicted(&self, preferred: &str, cards: &[Card]) -> String {
+        let fresh = |c: &Candidate| c.card.as_ref().and_then(|card| cards.iter().find(|x| x.uuid == card.uuid));
+        let safe = |c: &Candidate| {
+            if !c.gpu { return true; }
+            let Some(card) = fresh(c) else { return false; };
+            let shared = self.settings.used.contains(&card.index);
+            let own = c.name == self.current && self.reader.is_some();
+            // Forecast extra headroom for growing KV and queued demand on
+            // language GPUs. No invented bytes/token: use token occupancy
+            // as a dimensionless risk and a conservative reserve margin.
+            let extra = if shared { (self.pressure.kv_risk().min(1.0) * 1024.0) as u64
+                + 256 * self.pressure.demand() as u64 } else { 0 };
+            let minimum = if own { 512 } else { RESERVE + 512 };
+            card.free >= minimum + extra &&
+                !(shared && self.pressure.severe()) &&
+                self.pressure.links.get(&card.index).copied().unwrap_or(0.0) < 0.85
+        };
+        let eligible = |c: &Candidate| safe(c) && (c.name == self.current ||
+            self.policy.failed_until.get(&c.name).copied().unwrap_or(0) <= self.policy.turns);
+        if self.candidates.iter().any(|c| c.name == preferred && eligible(c)) {
+            return preferred.into();
+        }
+        // Pressure may override the normal cooldown to evacuate a shared
+        // device; prefer an eligible spare with learned cost, otherwise CPU.
+        self.candidates.iter().filter(|c| eligible(c)).min_by(|a, b| {
+            let score = |c: &Candidate| {
+                let measured = self.policy.stats.get(&(c.name.clone(), self.work))
+                    .map(|s| s.wall.value).unwrap_or(if c.gpu { 100_000.0 } else { 110_000.0 });
+                let link = c.card.as_ref().and_then(|x| self.pressure.links.get(&x.index)).copied().unwrap_or(0.0);
+                measured * (1.0 + link) + if c.name != self.current { 1000.0 } else { 0.0 }
+            };
+            score(a).total_cmp(&score(b))
+        }).map(|c| c.name.clone()).unwrap_or_else(|| "cpu".into())
     }
     fn observe(&mut self, line: &str) {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 11 || fields[0] != "OBS" || !self.candidates.iter().any(|c| c.name == fields[1]) { return; }
-        if let (Ok(hint_prompt), Ok(hint_output), Ok(images), Ok(prompt), Ok(output), Ok(enc), Ok(pp), Ok(tg), Ok(wall)) =
+        if fields.len() != 12 || fields[0] != "OBS" || !self.candidates.iter().any(|c| c.name == fields[1]) { return; }
+        if let (Ok(hint_prompt), Ok(hint_output), Ok(images), Ok(prompt), Ok(output), Ok(enc), Ok(pp), Ok(tg), Ok(wall), Ok(demand)) =
             (fields[2].parse(), fields[3].parse(), fields[4].parse(), fields[5].parse(), fields[6].parse(),
-             fields[7].parse(), fields[8].parse(), fields[9].parse(), fields[10].parse()) {
-            self.policy.observe(fields[1], bucket(hint_prompt, hint_output, images), prompt, output, images, enc, pp, tg, wall);
+             fields[7].parse(), fields[8].parse(), fields[9].parse(), fields[10].parse(), fields[11].parse::<u32>()) {
+            let mut work = bucket(hint_prompt, hint_output, images);
+            work.3 = demand.min(4);
+            self.policy.observe(fields[1], work, prompt, output, images, enc, pp, tg, wall);
+            self.dirty = true;
+            self.save();
         }
     }
     fn encode(&mut self, line: &str) -> String {
         if self.pending {
             self.pending = false;
             self.policy.turns = self.policy.turns.saturating_add(1);
-            let next = self.policy.choose(&self.current, &self.candidates, self.work);
+            let preferred = if self.pressure.severe() { self.current.clone() } else {
+                self.policy.choose(&self.current, &self.candidates, self.work)
+            };
+            let fresh = nvidia_cards(Instant::now() + Duration::from_secs(5));
+            // Missing discovery is not evidence of pressure. Preserve the
+            // running reader; actual failure still triggers CPU fallback.
+            let next = if fresh.is_empty() { self.current.clone() } else { self.predicted(&preferred, &fresh) };
+            if next != self.current && next != preferred {
+                eprintln!("[strata] predictive vision migration: cache={:.2} kv={:.2} pcie={:.2} demand={}",
+                    self.pressure.cache_risk(), self.pressure.kv_risk(), self.pressure.link_risk(), self.pressure.demand());
+            }
             self.migrate(&next);
         }
         if self.reader.is_none() { let _ = self.open("cpu"); }
@@ -223,12 +398,13 @@ impl Scheduler {
     }
 }
 impl Drop for Scheduler {
-    fn drop(&mut self) { if let Some(reader) = self.reader.take() { reader.stop(); } }
+    fn drop(&mut self) { self.save(); if let Some(reader) = self.reader.take() { reader.stop(); } }
 }
 fn run(args: Vec<String>) -> io::Result<()> {
     let initial = args.chunks_exact(2).find(|p| p[0] == "--initial").map(|p| p[1].clone())
         .ok_or_else(|| invalid("missing initial placement"))?;
-    let mut scheduler = Scheduler::new(settings(&args)?, &initial)?;
+    let profile = args.chunks_exact(2).find(|p| p[0] == "--profile-key").map(|p| p[1].as_str()).unwrap_or("");
+    let mut scheduler = Scheduler::new(settings(&args)?, &initial, profile)?;
     let mut out = BufWriter::new(io::stdout().lock());
     writeln!(out, "READY {} ASYNC {}", scheduler.width, u8::from(scheduler.async_safe))?;
     out.flush()?;
@@ -243,6 +419,7 @@ fn run(args: Vec<String>) -> io::Result<()> {
     for line in rx {
         if line == "QUIT" { break; }
         if line.starts_with("OBS ") { scheduler.observe(&line); continue; }
+        if line.starts_with("PRESS ") { if let Some(p) = Pressure::parse(&line) { scheduler.pressure = p; } continue; }
         if let Some(rest) = line.strip_prefix("BEGIN ") {
             let fields: Vec<_> = rest.split_whitespace().collect();
             if fields.len() == 3 {
@@ -295,6 +472,30 @@ mod tests {
         for _ in 0..20 { p.observe("cuda:1", bucket(1024, 128, 1), 1024, 128, 1, 100., 1000., 900., 2000.); }
         assert_eq!(p.choose("cpu", &candidates(), b), "cuda:1");
         assert_eq!(p.choose("cpu", &candidates(), bucket(32768, 128, 1)), "cpu");
+    }
+    #[test]
+    fn pressure_uses_directional_link_and_projected_kv() {
+        let p = Pressure::parse("PRESS 1 2 8000 10000 1500 1000 2000 0.95 0.1 0:100:12000:3:16").unwrap();
+        assert_eq!(p.demand(), 3);
+        assert!(p.kv_risk() > 0.9);
+        assert_eq!(p.cache_risk(), 0.5);
+        assert!(p.link_risk() > 0.7);
+        assert!(p.severe());
+        let unknown = Pressure::parse("PRESS 0 0 0 0 0 0 0 -1 -1").unwrap();
+        assert!(!unknown.severe());
+    }
+    #[test]
+    fn runtime_profile_roundtrip() {
+        let scratch = Scratch::new().unwrap();
+        let path = scratch.0.join("runtime.tsv");
+        let mut p = Policy::default();
+        let mut b = bucket(1024, 128, 1);
+        b.3 = 2;
+        p.observe("cpu", b, 1024, 128, 1, 2000., 1000., 1000., 4000.);
+        p.save(&path, "profile").unwrap();
+        let restored = Policy::load(&path, "profile", &candidates());
+        assert_eq!(restored.stats[&("cpu".into(), b)].wall.value, 4000.);
+        assert!(Policy::load(&path, "wrong", &candidates()).stats.is_empty());
     }
     #[test]
     fn cooldown_and_failed_device_backoff() {

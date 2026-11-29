@@ -3663,10 +3663,11 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
-    def runtime_begin(self, prompt, output, images):
+    def runtime_begin(self, prompt, output, images, pressure=None):
         """Forward bounded feedback and workload hints to the native worker."""
         self.runtime_samples.items = []
-        hint = (max(1, int(prompt)), max(1, int(output or 128)), max(1, images))
+        pressure, demand = pressure or ("PRESS 0 0 0 0 0 0 0 -1 -1", 0)
+        hint = (max(1, int(prompt)), max(1, int(output or 128)), max(1, images), min(4, demand))
         if self.runtime_active and self.alive():
             for _ in range(64):
                 try:
@@ -3674,7 +3675,8 @@ class Vision:
                 except queue.Empty:
                     break
                 self.proc.stdin.write(sample + "\n")
-            self.proc.stdin.write("BEGIN %d %d %d\n" % hint)
+            self.proc.stdin.write(pressure + "\n")
+            self.proc.stdin.write("BEGIN %d %d %d\n" % hint[:3])
             self.proc.stdin.flush()
         return hint
 
@@ -3687,7 +3689,7 @@ class Vision:
         name = items[0][0]
         # No blocking process I/O while the engine holds its request lock.
         line = (f"OBS {name} {hint[0]} {hint[1]} {hint[2]} {prompt} {output} "
-                f"{encode_ms:.3f} {prefill:.3f} {decode:.3f} {wall:.3f}")
+                f"{encode_ms:.3f} {prefill:.3f} {decode:.3f} {wall:.3f} {hint[3]}")
         try:
             self.runtime_observations.put_nowait(line)
         except queue.Full:
@@ -3760,12 +3762,20 @@ class Vision:
             self._close_locked()
 
     def _close_locked(self):
+        was_runtime = getattr(self, "runtime_active", False)
         self.runtime_active = self.runtime_async = False
         proc, self.proc = self.proc, None
         if proc is None:
             self.stopped = True
             return
         try:
+            if was_runtime:
+                for _ in range(256):
+                    try:
+                        sample = self.runtime_observations.get_nowait()
+                    except queue.Empty:
+                        break
+                    proc.stdin.write(sample + "\n")
             proc.stdin.write("QUIT\n")
             proc.stdin.flush()
             proc.wait(timeout=10)
@@ -5328,6 +5338,61 @@ class Service:
             print(f"[strata] the picture encoder could not be stopped: {e}", flush=True)
             return False
 
+    def _vision_pressure(self, prompt, output):
+        """Snapshot existing telemetry only: never issue an engine control
+        command from the image path. Rust interprets these raw observations.
+        KV tokens are occupancy/growth proxies, not measured allocated bytes.
+        """
+        def integer(value):
+            try:
+                return max(0, int(value or 0))
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+        def fraction(value):
+            try:
+                value = float(value)
+                return value if 0 <= value <= 1 else -1
+            except (TypeError, ValueError, OverflowError):
+                return -1
+
+        with self.status_lock:
+            active = len(self.live_reqs) or int(bool(self.status.get("busy")))
+            queued = integer(self.status.get("queued"))
+            rows = [dict(st) for st, _ in self.live_reqs.values()] or ([dict(self.status)] if active else [])
+            last = dict(self.history[-1]) if self.history else {}
+        # Per-slot held tokens are available from the batched engine. A
+        # single engine retains its previous prompt: use the last completed
+        # request's token count only when idle.
+        slots = integer(getattr(self.engine, "batch", 0)) or 1
+        ctx = integer(getattr(self.engine, "max_context", 0))
+        held = 0
+        if slots > 1 and hasattr(self.engine, "slot_held"):
+            held = sum(len(ids) for ids in list(self.engine.slot_held) if ids is not None)
+        elif not active:
+            held = integer(last.get("prompt_total")) + integer(last.get("output_tokens"))
+        live = sum(integer(r.get("prompt_tokens")) + integer(r.get("generated")) for r in rows)
+        future = sum(max(0, integer(r.get("max_tokens")) - integer(r.get("generated"))) for r in rows)
+        # Bound unbounded completion requests by the available context.
+        new = min(ctx or 0, integer(prompt) + integer(output or 128))
+        growth = min(ctx * slots, future + new) if ctx else 0
+        info = dict(getattr(self.engine, "info", {}) or {})
+        vram = info.get("vram") or {}
+        cache = integer(vram.get("expert_cache_mib", info.get("expert_cache_mib")))
+        full = integer(vram.get("expert_cache_full_mib", info.get("expert_cache_full_mib")))
+        values = ["PRESS", active, queued, max(held, live), ctx * slots, growth, cache, full,
+                  fraction(last.get("hit_rate")), fraction(last.get("pcie_share"))]
+        tel = getattr(self, "telemetry", None)
+        hardware = tel.snapshot().get("now", {}) if tel else {}
+        gpus = hardware.get("gpus") or [{"index": getattr(self, "gpu_index", 0),
+            **{k: hardware.get("gpu_" + k) for k in ("pcie_rx_mb", "pcie_tx_mb", "pcie_gen", "pcie_gen_max", "pcie_width")}}]
+        for gpu in gpus:
+            rx, tx = gpu.get("pcie_rx_mb"), gpu.get("pcie_tx_mb")
+            gen, width = gpu.get("pcie_gen_max") or gpu.get("pcie_gen"), gpu.get("pcie_width")
+            if None not in (rx, tx, gen, width):
+                values.append(f"{integer(gpu.get('index'))}:{rx}:{tx}:{integer(gen)}:{integer(width)}")
+        return " ".join(map(str, values)), min(4, active + queued)
+
     def _vision_down(self) -> bool:
         """The encoder should run and does not (the engine's load starts it again).  An elastic encoder is down
         between pictures by design: it starts in the image turn (_vision_up), not with the engine."""
@@ -6146,7 +6211,7 @@ class Service:
                         raise ClientGone()
                     measured = bool(getattr(v, "runtime_active", False))
                     started_vision = time.perf_counter()
-                    hint = v.runtime_begin(len(ids), max_new, len(images)) if measured else None
+                    hint = v.runtime_begin(len(ids), max_new, len(images), self._vision_pressure(len(ids), max_new)) if measured else None
                     try:
                         encoded = (v.encode_all(images, cancel) if hasattr(v, "encode_all")
                                    else [v.encode(src) for src in images])
@@ -6871,7 +6936,7 @@ class Service:
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
-                            if (vision_measure and not par and not admission_rejected and not cancel.is_set()
+                            if (vision_measure and not admission_rejected and not cancel.is_set()
                                     and finish in ("stop", "length", "tool_calls") and segments
                                     and hasattr(self.vision, "runtime_observe")):
                                 self.vision.runtime_observe(vision_measure, max(0, seen - (last.get("reused") or 0)),

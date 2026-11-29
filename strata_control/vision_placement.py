@@ -6,6 +6,7 @@ the returned placement. Old reader binaries retain their configured mode.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -126,6 +127,12 @@ def runtime_args(original, selected, vcfg, used_cards, config_path, env):
             "--threads", str(v.get("threads") or 0), "--used", ",".join(map(str, used)),
             "--off", ",".join(map(str, off)), "--parallel", str(max(1, int(selected.get("parallel") or 1))),
             "--text-seconds", str(max(0., float(v.get("text_seconds_per_image", 120)))), "--initial", initial]
+    # Hash model/engine settings without exposing environment values or secrets
+    # in process arguments. Rust combines this with hardware/file identity.
+    identity = json.dumps({"args": selected.get("args"), "env": selected.get("env"),
+                           "exe": selected.get("exe"), "parallel": selected.get("parallel"),
+                           "roles": roles}, sort_keys=True)
+    args.extend(["--profile-key", hashlib.sha256(identity.encode()).hexdigest()])
     if mask is not None:
         args.extend(["--mask", mask])
     try:
