@@ -21,6 +21,7 @@
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "vision_runtime.h"
 
 #include <algorithm>
 #if !defined(_WIN32)
@@ -36,6 +37,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <exception>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -65,6 +68,131 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     out = rest.substr(sp + 1);
     return !img.empty() && !out.empty();
 }
+
+struct NativeVision {
+    mtmd_context* ctx;
+    int width;
+    int max_tokens;
+};
+
+struct BitmapGuard {
+    mtmd_helper_bitmap_wrapper value;
+    ~BitmapGuard() {
+        if (value.bitmap) mtmd_bitmap_free(value.bitmap);
+        if (value.video_ctx) mtmd_helper_video_free(value.video_ctx);
+    }
+};
+
+static int encode_impl(NativeVision& state, const char* image, strata_vision_sink sink,
+                       void* user, std::string& err) {
+    BitmapGuard bitmap{mtmd_helper_bitmap_init_from_file(state.ctx, image, false,
+                                                       mtmd_helper_init_opt_default())};
+    if (!bitmap.value.bitmap) {
+        err = std::string("cannot read the image ") + image;
+        return 1;
+    }
+    std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)>
+        chunks(mtmd_input_chunks_init(), mtmd_input_chunks_free);
+    if (!chunks) { err = "cannot allocate image chunks"; return 1; }
+    const std::string prompt = mtmd_default_marker();
+    mtmd_input_text txt{prompt.c_str(), prompt.size(), false, true};
+    const mtmd_bitmap* bm[1] = {bitmap.value.bitmap};
+    const mtmd_input_chunk* ichunk = nullptr;
+    if (mtmd_tokenize(state.ctx, chunks.get(), &txt, bm, 1) != 0) err = "the image could not be preprocessed";
+    for (size_t c = 0; err.empty() && c < mtmd_input_chunks_size(chunks.get()); ++c) {
+        const auto* ch = mtmd_input_chunks_get(chunks.get(), c);
+        if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) ichunk = ch;
+    }
+    if (err.empty() && !ichunk) err = "no image chunk";
+    if (!err.empty()) return 1;
+    const size_t count = mtmd_input_chunk_get_n_tokens(ichunk);
+    if (count == 0 || count > INT32_MAX) { err = "invalid image token count"; return 1; }
+    const int n = static_cast<int>(count);
+    const auto* it = mtmd_input_chunk_get_tokens_image(ichunk);
+    const mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(it, 0, count - 1);
+    const int64_t nx = static_cast<int64_t>(last.x) + 1, ny = static_cast<int64_t>(last.y) + 1;
+    if (nx <= 0 || ny <= 0 || nx > INT32_MAX || ny > INT32_MAX || nx * ny != n) {
+        err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
+        return 1;
+    }
+    if (state.max_tokens > 0 && n > static_cast<int64_t>(state.max_tokens) + state.max_tokens / 8) {
+        err = "the picture became " + std::to_string(n) + " image tokens, over the limit of " +
+              std::to_string(state.max_tokens) + " (vision.max_tokens); send a smaller picture or raise the limit";
+        return 1;
+    }
+    if (mtmd_encode_chunk(state.ctx, ichunk) != 0) { err = "the vision encoder failed"; return 1; }
+    const float* data = mtmd_get_output_embd(state.ctx);
+    if (!data) { err = "the vision encoder returned no embeddings"; return 1; }
+    if (sink(user, data, n, static_cast<int32_t>(nx), static_cast<int32_t>(ny), state.width) != 0) {
+        err = "cannot write embeddings";
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" int encode_native(void* context, const char* image, strata_vision_sink sink,
+                            void* user, char* error, size_t capacity) noexcept {
+    try {
+        if (!context || !image || !sink) return 1;
+        std::string message;
+        const int result = encode_impl(*static_cast<NativeVision*>(context), image, sink, user, message);
+        if (result != 0 && error && capacity) std::snprintf(error, capacity, "%s", message.c_str());
+        return result;
+    } catch (const std::exception& e) {
+        if (error && capacity) std::snprintf(error, capacity, "%s", e.what());
+    } catch (...) {
+        if (error && capacity) std::snprintf(error, capacity, "unknown native vision error");
+    }
+    return 1;
+}
+
+#ifndef STRATA_VISION_RUST
+struct LegacyOutput {
+    std::string path;
+    std::string error;
+    int32_t n = 0, nx = 0, ny = 0;
+};
+
+extern "C" int legacy_sink(void* user, const float* data, int32_t n, int32_t nx, int32_t ny, int32_t width) noexcept {
+    auto& out = *static_cast<LegacyOutput*>(user);
+    try {
+        FILE* f = std::fopen(out.path.c_str(), "wb");
+        if (!f) { out.error = "cannot write " + out.path; return 1; }
+        const int32_t hdr[5] = {0x31455653, n, nx, ny, width};
+        const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 &&
+                        std::fwrite(data, sizeof(float) * static_cast<size_t>(width), static_cast<size_t>(n), f) == static_cast<size_t>(n);
+        const bool closed = std::fclose(f) == 0;
+        if (!ok || !closed) { out.error = "short write to " + out.path; return 1; }
+        out.n = n; out.nx = nx; out.ny = ny;
+        return 0;
+    } catch (...) { return 1; }
+}
+
+static int legacy_run(NativeVision& state) {
+    std::printf("READY %d\n", state.width);
+    std::fflush(stdout);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line == "QUIT") break;
+        std::string img, out;
+        if (!parse_enc(line, img, out)) {
+            std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue;
+        }
+        LegacyOutput output{out};
+        char error[2048] = {};
+        const auto t0 = std::chrono::steady_clock::now();
+        if (encode_native(&state, img.c_str(), legacy_sink, &output, error, sizeof error) == 0) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("OK %d %d %d %.0f\n", output.n, output.nx, output.ny, ms);
+        } else {
+            std::printf("ERR %s\n", output.error.empty() ? error : output.error.c_str());
+        }
+        std::fflush(stdout);
+    }
+    return 0;
+}
+#endif
 
 }  // namespace
 
@@ -99,6 +227,14 @@ int main(int argc, char** argv) {
         if (a == "--mmproj") mmproj = next();
         else if (a == "--model") model = next();
         else if (a == "--gpu") gpu = true;
+        else if (a == "--runtime") {
+#ifdef STRATA_VISION_RUST
+            std::puts("rust-ffi");
+#else
+            std::puts("cpp");
+#endif
+            return 0;
+        }
         else if (a == "--version") {
 #ifdef STRATA_VISION_HIP
             std::printf("strata-vision hip (GPU architectures: %s)\n", STRATA_VISION_HIP_ARCHS);
@@ -148,7 +284,7 @@ int main(int argc, char** argv) {
             found = found || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
         }
         if (!found) {
-            std::printf("ERR this picture reader found no GPU backend\\n");
+            std::printf("ERR this picture reader found no GPU backend\n");
             std::fflush(stdout);
             return 3;
         }
@@ -292,64 +428,14 @@ int main(int argc, char** argv) {
         mtmd_input_chunks_free(chunks);
         if (bm) mtmd_bitmap_free(bm);
     }
-    std::printf("READY %d\n", n_embd);
-    std::fflush(stdout);
-
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        if (line == "QUIT") break;
-        std::string img, out;
-        if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
-        const auto t0 = std::chrono::steady_clock::now();
-        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false,
-                                                                            mtmd_helper_init_opt_default());
-        if (!bw.bitmap) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
-        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        const std::string prompt = mtmd_default_marker();
-        mtmd_input_text txt{prompt.c_str(), prompt.size(), false, true};
-        const mtmd_bitmap* bm[1] = {bw.bitmap};
-        std::string err;
-        const mtmd_input_chunk* ichunk = nullptr;
-        if (mtmd_tokenize(ctx, chunks, &txt, bm, 1) != 0) err = "the image could not be preprocessed";
-        for (size_t c = 0; err.empty() && c < mtmd_input_chunks_size(chunks); ++c) {
-            const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks, c);
-            if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) ichunk = ch;
-        }
-        if (err.empty() && !ichunk) err = "no image chunk";
-        if (err.empty() && mtmd_encode_chunk(ctx, ichunk) != 0) err = "the vision encoder failed";
-        if (err.empty()) {
-            const mtmd_image_tokens* it = mtmd_input_chunk_get_tokens_image(ichunk);
-            const int n = (int) mtmd_input_chunk_get_n_tokens(ichunk);
-            // the grid from the decoder positions (nx/ny getters are deprecated): x and y of the last token
-            const mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(it, 0, (size_t) n - 1);
-            const int nx = (int) last.x + 1, ny = (int) last.y + 1;
-            if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
-            // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth) the picture is refused
-            if (err.empty() && max_tokens > 0 && n > max_tokens + max_tokens / 8)
-                err = "the picture became " + std::to_string(n) + " image tokens, over the limit of " + std::to_string(max_tokens) +
-                      " (vision.max_tokens); send a smaller picture or raise the limit";
-            const float* embd = mtmd_get_output_embd(ctx);
-            FILE* f = err.empty() ? std::fopen(out.c_str(), "wb") : nullptr;
-            if (err.empty() && !f) err = "cannot write " + out;
-            if (f) {
-                const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
-                const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 &&
-                                std::fwrite(embd, sizeof(float) * (size_t) n_embd, (size_t) n, f) == (size_t) n;
-                std::fclose(f);
-                if (!ok) err = "short write to " + out;
-                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (ok) std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
-            }
-        }
-        if (!err.empty()) std::printf("ERR %s\n", err.c_str());
-        std::fflush(stdout);
-        mtmd_input_chunks_free(chunks);
-        mtmd_bitmap_free(bw.bitmap);
-        if (bw.video_ctx) mtmd_helper_video_free(bw.video_ctx);
-    }
+    NativeVision state{ctx, n_embd, max_tokens};
+#ifdef STRATA_VISION_RUST
+    const int status = strata_vision_run(&state, n_embd, encode_native);
+#else
+    const int status = legacy_run(state);
+#endif
     mtmd_free(ctx);
     llama_model_free(text);
     llama_backend_free();
-    return 0;
+    return status;
 }

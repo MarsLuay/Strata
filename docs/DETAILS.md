@@ -1002,6 +1002,12 @@ card's reader is `strata-vision-hip`; if it cannot start, the server starts the 
 A picture becomes up to 1,024 tokens of the context (a 640x480 photo: 300). The same picture sent again, as chat apps do on
 every turn, is encoded once.
 
+### Rust vision runtime
+
+Source builds of the separate image reader use the Rust resident runtime automatically when a native Rust toolchain is available. The `READY`, `ENC`, `OK`, `ERR` and `QUIT` protocol and SVE1 embedding layout stay compatible with the existing server. Rust owns command parsing, the resident request loop, embedding dimension validation and output serialization. The native mtmd/GGML backend passes a borrowed embedding buffer through a synchronous C ABI without an intermediate embedding allocation. CPU, CUDA, HIP, SYCL and Metal compute kernels remain native.
+
+Use `-DSTRATA_VISION_RUST=ON` when configuring the reader with CMake to require Rust, or `OFF` to retain the C++ compatibility runtime. `strata-vision --runtime` reports `rust-ffi` or `cpp`. The language server still uses the reader process for isolation; this does not yet remove server-side Python placement or the embedding file handoff to the language engine.
+
 ### Automatic measured vision placement
 
 New automatic CUDA and Metal profiles compare the CPU and eligible GPU readers before loading the language model. The comparison uses two local synthetic image encodes with the same token budget; unsupported or insufficient-memory devices are skipped. The score adds a conservative estimated expert-cache opportunity cost for GPUs used by the language model (default 120 seconds of text work per image, configurable as `vision.text_seconds_per_image`). Spare GPUs have no such penalty. Results are cached beside the model config and invalidated on changes to the model, reader, devices, driver, memory-pressure bucket or engine arguments. Explicit CPU/GPU selections and a pinned `cuda_device` bypass calibration. Existing profiles can set `vision.placement: "auto"`; `"manual"` keeps their selected reader. Lazy startup, DeepSeek's integrated tower, and other backends retain their existing behavior. This is an encoder benchmark and estimated text-side cost, not an end-to-end prefill/decode benchmark.
