@@ -3698,8 +3698,16 @@ class Vision:
                 self.proc.stdin.write(pressure + "\nPREDICT\n")
                 self.proc.stdin.flush()
                 reply = self._readline(15, "vision pressure preflight").strip()
-                if not reply.startswith("PREDICTED "):
+                fields = reply.split()
+                if fields == ["PREDICTED", "0"] or fields == ["PREDICTED", "1"]:
+                    # Old scheduler does not identify the freed device.
+                    return None
+                if len(fields) != 4 or fields[:2] != ["PREDICTED", "1"]:
                     raise RuntimeError("invalid vision pressure preflight response")
+                device, freed = int(fields[2]), int(fields[3])
+                if device < 0 or freed < 0:
+                    raise ValueError("invalid vision evacuation counters")
+                return device, freed
             except (OSError, RuntimeError, ValueError) as e:
                 # Do not retain a reader with an uncertain protocol state.
                 self._close_locked()
@@ -5422,6 +5430,36 @@ class Service:
                 values.append(f"{integer(gpu.get('index'))}:{rx}:{tx}:{integer(gen)}:{integer(width)}")
         return " ".join(map(str, values)), min(4, active + queued)
 
+    def _reclaim_vision_vram(self, evacuation):
+        """Refill expert cache only after a confirmed release on its GPU.
+        Caller holds the single-inference FIFO. Honor the user's explicit
+        reserve; None keeps the engine's original reserve.
+        """
+        if evacuation is None or not self.loaded() or not hasattr(self.engine, "vram"):
+            return
+        device, freed = evacuation
+        info = dict(getattr(self.engine, "info", {}) or {})
+        indices = getattr(self, "gpu_indices", None) or [getattr(self, "gpu_index", 0)]
+        # VRAM operates on the primary cache. Avoid guessing that a remote
+        # or split-stage allocation can be reclaimed by that command.
+        if len(indices) != 1 or device != int(indices[0]) or freed < 256:
+            return
+        if str(info.get("vram_elastic", 0)).lower() not in ("1", "true"):
+            return
+        # Elastic KV and expert-cache resizing are mutually exclusive in the
+        # current engine. Do not reclaim memory on a build that reports both.
+        if info.get("kv_alloc_cells"):
+            return
+        reserve = self.vram_reserve if self.vram_reserve_asked else None
+        start = time.monotonic()
+        try:
+            out = self.engine.vram(reserve)
+            print(f"[strata] vision evacuation: expert cache {out.get('expert_cache_mib')} of "
+                  f"{out.get('expert_cache_full_mib')} MiB after reclaim "
+                  f"({time.monotonic() - start:.2f}s, {freed} MiB observed released)", flush=True)
+        except ValueError as e:
+            print(f"[strata] vision evacuation: cache reclaim declined ({e})", flush=True)
+
     def _vision_down(self) -> bool:
         """The encoder should run and does not (the engine's load starts it again).  An elastic encoder is down
         between pictures by design: it starts in the image turn (_vision_up), not with the engine."""
@@ -6670,7 +6708,8 @@ class Service:
                     if not par:
                         self.ensure_loaded()
                         if getattr(self.vision, "runtime_active", False) and not getattr(self.vision, "runtime_async", False):
-                            self.vision.runtime_preflight(self._vision_pressure(len(ids), max_new)[0])
+                            evacuation = self.vision.runtime_preflight(self._vision_pressure(len(ids), max_new)[0])
+                            self._reclaim_vision_vram(evacuation)
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()

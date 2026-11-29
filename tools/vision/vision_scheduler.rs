@@ -5,6 +5,8 @@ use std::io::BufWriter;
 
 const MIN_SAMPLES: u32 = 3;
 const SWITCH_INTERVAL: u64 = 4;
+// Amortize a cold reader start over the minimum residency interval.
+const MIGRATION_HORIZON: f64 = SWITCH_INTERVAL as f64;
 const MAX_OBSERVATIONS: usize = 256;
 const PROFILE_TTL: u64 = 30 * 86400;
 const PROFILE_VERSION: &str = "vision-runtime-v1";
@@ -145,6 +147,8 @@ impl Topology {
 struct Policy {
     stats: BTreeMap<(String, Bucket), Stats>,
     total: BTreeMap<String, u32>,
+    loads: BTreeMap<String, Mean>,
+    stops: BTreeMap<String, Mean>,
     turns: u64,
     last_switch: u64,
     failed_until: BTreeMap<String, u64>,
@@ -164,6 +168,12 @@ impl Policy {
         let n = self.total.entry(name.to_owned()).or_default();
         *n = n.saturating_add(1);
     }
+    fn migration_ms(&self, from: &str, to: &str) -> f64 {
+        if from == to { return 0.0; }
+        let load = self.loads.get(to).map_or(0.0, |m| m.value);
+        let stop = self.stops.get(from).map_or(0.0, |m| m.value);
+        load + stop
+    }
     fn choose(&self, current: &str, candidates: &[Candidate], work: Bucket) -> String {
         if self.turns.saturating_sub(self.last_switch) < SWITCH_INTERVAL { return current.into(); }
         let available = |name: &str| self.failed_until.get(name).copied().unwrap_or(0) <= self.turns;
@@ -179,9 +189,10 @@ impl Policy {
         let mut best = (current.to_owned(), base.wall.value);
         for c in candidates.iter().filter(|c| available(&c.name)) {
             if let Some(s) = self.stats.get(&(c.name.clone(), work)).filter(|s| s.wall.n >= MIN_SAMPLES) {
-                if s.wall.value < best.1 && s.prefill.value <= base.prefill.value * 1.20
+                let adjusted = s.wall.value + self.migration_ms(current, &c.name) / MIGRATION_HORIZON;
+                if adjusted < best.1 && s.prefill.value <= base.prefill.value * 1.20
                     && s.decode.value <= base.decode.value * 1.20 {
-                    best = (c.name.clone(), s.wall.value);
+                    best = (c.name.clone(), adjusted);
                 }
             }
         }
@@ -196,8 +207,21 @@ impl Policy {
         if lines.next() != Some(key) { return p; }
         let Some(stamp) = lines.next().and_then(|x| x.parse::<u64>().ok()) else { return p; };
         if stamp > now() || now() - stamp >= PROFILE_TTL { return p; }
-        for line in lines.take(MAX_OBSERVATIONS) {
+        // Older v1 profiles contain only workload rows; retain them.
+        for line in lines.take(MAX_OBSERVATIONS + 2 * (MAX_CARDS + 1)) {
             let f: Vec<_> = line.split('\t').collect();
+            if f.len() == 4 && (f[0] == "LOAD" || f[0] == "STOP") {
+                if candidates.iter().any(|c| c.name == f[1]) {
+                    if let (Ok(n), Ok(value)) = (f[2].parse::<u32>(), f[3].parse::<f64>()) {
+                        if n > 0 && value.is_finite() && value >= 0.0 {
+                            let map = if f[0] == "LOAD" { &mut p.loads } else { &mut p.stops };
+                            map.insert(f[1].to_owned(), Mean { n, value });
+                        }
+                    }
+                }
+                continue;
+            }
+            if p.stats.len() >= MAX_OBSERVATIONS { continue; }
             if f.len() != 13 || !candidates.iter().any(|c| c.name == f[0]) { continue; }
             let parsed = (|| -> Option<(Bucket, Stats)> {
                 let b = Bucket(f[1].parse().ok()?, f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
@@ -224,6 +248,9 @@ impl Policy {
         let result = (|| {
             let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             writeln!(file, "{}\n{}", key, now())?;
+            for (label, map) in [("LOAD", &self.loads), ("STOP", &self.stops)] {
+                for (name, m) in map { writeln!(file, "{}\t{}\t{}\t{}", label, name, m.n, m.value)?; }
+            }
             for ((name, b), s) in &self.stats {
                 write!(file, "{}\t{}\t{}\t{}\t{}", name, b.0, b.1, b.2, b.3)?;
                 for m in [s.wall, s.encode, s.prefill, s.decode] { write!(file, "\t{}\t{}", m.n, m.value)?; }
@@ -343,15 +370,29 @@ impl Scheduler {
                 .ok_or_else(|| invalid("GPU disappeared"))?;
             if fresh.free < RESERVE + 512 { return Err(invalid("GPU lacks vision headroom")); }
         }
-        let reader = Reader::start(&self.settings, c, Instant::now() + Duration::from_secs(35))?;
+        let start = Instant::now();
+        let reader = Reader::start(&self.settings, c, start + Duration::from_secs(35))?;
         if self.width != 0 && reader.width != self.width { return Err(invalid("embedding width changed")); }
+        self.policy.loads.entry(name.to_owned()).or_default().add(start.elapsed().as_secs_f64() * 1000.0);
+        self.dirty = true;
         self.width = reader.width; self.current = name.to_owned(); self.reader = Some(reader);
+        self.save();
         Ok(())
+    }
+    fn stop_reader(&mut self) -> bool {
+        if let Some(reader) = self.reader.take() {
+            let start = Instant::now();
+            reader.stop();
+            self.policy.stops.entry(self.current.clone()).or_default().add(start.elapsed().as_secs_f64() * 1000.0);
+            self.dirty = true;
+            return true;
+        }
+        false
     }
     fn migrate(&mut self, name: &str) {
         if name == self.current && self.reader.is_some() { return; }
         let old = self.current.clone();
-        if let Some(reader) = self.reader.take() { reader.stop(); }
+        self.stop_reader();
         if let Err(e) = self.open(name) {
             eprintln!("[strata] vision migration {} -> {} rejected: {}", old, name, e);
             self.policy.failed(name);
@@ -408,28 +449,37 @@ impl Scheduler {
                     .map(|s| s.wall.value).unwrap_or(if c.gpu { 100_000.0 } else { 110_000.0 });
                 let link = c.card.as_ref().and_then(|x| self.pressure.links.get(&x.index)).copied().unwrap_or(0.0);
                 let path = c.card.as_ref().map_or(0.0, |x| self.topology.contention(x.index, &self.settings.used, &self.pressure));
-                measured * (1.0 + link + path) + if c.name != self.current { 1000.0 } else { 0.0 }
+                measured * (1.0 + link + path)
+                    + self.policy.migration_ms(&self.current, &c.name) * (1.0 + link + path) / MIGRATION_HORIZON
             };
             score(a).total_cmp(&score(b))
         }).map(|c| c.name.clone()).unwrap_or_else(|| "cpu".into())
     }
-    fn preflight(&mut self) -> bool {
+    fn preflight(&mut self) -> Option<(u32, u64)> {
         // Host calls this only under its single-inference FIFO. Do not load
         // another model for a text request: release residency and defer the
         // destination load to the next uncached picture.
-        let Some(card) = self.candidates.iter().find(|c| c.name == self.current).and_then(|c| c.card.as_ref()) else { return false; };
-        if !self.settings.used.contains(&card.index) { return false; }
+        let card = self.candidates.iter().find(|c| c.name == self.current).and_then(|c| c.card.clone())?;
+        if !self.settings.used.contains(&card.index) || self.reader.is_none() { return None; }
         let fresh = nvidia_cards(Instant::now() + Duration::from_secs(4));
         let low = fresh.iter().find(|x| x.uuid == card.uuid).map_or(false, |x| {
             let need = self.pressure.projected_growth_bytes().map(|b| b.saturating_add((1 << 20) - 1) >> 20).unwrap_or(0);
             x.free < 512u64.saturating_add(need)
         });
-        if !low && !self.pressure.severe() { return false; }
-        if let Some(reader) = self.reader.take() { reader.stop(); }
-        eprintln!("[strata] proactive vision evacuation from {} before inference", self.current);
+        if !low && !self.pressure.severe() { return None; }
+        let before = fresh.iter().find(|x| x.uuid == card.uuid).map(|x| x.free);
+        self.stop_reader();
+        // Driver accounting can lag process exit. A bounded second sample
+        // confirms reclamation; never invent freed bytes when either is absent.
+        thread::sleep(Duration::from_millis(100));
+        let after = nvidia_cards(Instant::now() + Duration::from_secs(4))
+            .into_iter().find(|x| x.uuid == card.uuid).map(|x| x.free);
+        let freed = before.zip(after).map_or(0, |(a, b)| b.saturating_sub(a));
+        eprintln!("[strata] proactive vision evacuation from {} before inference ({} MiB observed free)", self.current, freed);
         self.current = "cpu".into();
         self.policy.last_switch = self.policy.turns;
-        true
+        self.save();
+        Some((card.index, freed))
     }
     fn observe(&mut self, line: &str) {
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -485,7 +535,7 @@ impl Scheduler {
     }
 }
 impl Drop for Scheduler {
-    fn drop(&mut self) { self.save(); if let Some(reader) = self.reader.take() { reader.stop(); } }
+    fn drop(&mut self) { self.stop_reader(); self.save(); }
 }
 fn run(args: Vec<String>) -> io::Result<()> {
     let initial = args.chunks_exact(2).find(|p| p[0] == "--initial").map(|p| p[1].clone())
@@ -508,7 +558,10 @@ fn run(args: Vec<String>) -> io::Result<()> {
         if line.starts_with("OBS ") { scheduler.observe(&line); continue; }
         if line.starts_with("PRESS ") { if let Some(p) = Pressure::parse(&line) { scheduler.pressure = p; } continue; }
         if line == "PREDICT" {
-            writeln!(out, "PREDICTED {}", u8::from(scheduler.preflight()))?;
+            match scheduler.preflight() {
+                Some((index, freed)) => writeln!(out, "PREDICTED 1 {} {}", index, freed)?,
+                None => writeln!(out, "PREDICTED 0")?,
+            }
             out.flush()?;
             continue;
         }
@@ -592,10 +645,27 @@ mod tests {
         let mut b = bucket(1024, 128, 1);
         b.3 = 2;
         p.observe("cpu", b, 1024, 128, 1, 2000., 1000., 1000., 4000.);
+        p.loads.entry("cpu".into()).or_default().add(3000.0);
+        p.stops.entry("cpu".into()).or_default().add(50.0);
         p.save(&path, "profile").unwrap();
         let restored = Policy::load(&path, "profile", &candidates());
+        assert_eq!(restored.loads["cpu"].value, 3000.0);
+        assert_eq!(restored.stops["cpu"].value, 50.0);
         assert_eq!(restored.stats[&("cpu".into(), b)].wall.value, 4000.);
         assert!(Policy::load(&path, "wrong", &candidates()).stats.is_empty());
+    }
+    #[test]
+    fn measured_cold_start_blocks_unprofitable_switch() {
+        let mut p = Policy::default();
+        p.turns = 7;
+        let b = bucket(1024, 128, 1);
+        for _ in 0..MIN_SAMPLES {
+            p.observe("cpu", b, 1024, 128, 1, 2000., 1000., 1000., 4000.);
+            p.observe("cuda:1", b, 1024, 128, 1, 100., 1000., 1000., 2100.);
+        }
+        assert_eq!(p.choose("cpu", &candidates(), b), "cuda:1");
+        p.loads.entry("cuda:1".into()).or_default().add(10000.);
+        assert_eq!(p.choose("cpu", &candidates(), b), "cpu");
     }
     #[test]
     fn cooldown_and_failed_device_backoff() {
